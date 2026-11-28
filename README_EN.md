@@ -891,13 +891,17 @@ pip install "unifypy[schema]"
 Submit built `.app` / `.dmg` artifacts to Apple notarization via `notarytool` + `stapler` (requires Xcode Command Line Tools and a valid Developer ID signing certificate):
 
 ```bash
+# Developer ID certificate (recommended via env var; also supported in macos.codesign_identity)
+export UNIFYPY_CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)"
+
+# Apple notarization credentials (env vars or keychain profile)
 export UNIFYPY_APPLE_ID="you@example.com"
 export UNIFYPY_TEAM_ID="TEAMID"
 export UNIFYPY_APPLE_PASSWORD="app-specific-password"
 # Or use a stored keychain profile:
 # export UNIFYPY_NOTARY_PROFILE="AC_PASSWORD"
 
-unifypy . --config build.json --notarize
+unifypy . --config build.json --clean --notarize
 ```
 
 ### Windows MSI (Experimental)

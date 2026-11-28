@@ -11,7 +11,7 @@ from unifypy.core.plugin import BasePlugin
 from unifypy.platforms.macos.post_processor import MacOSPostProcessor
 from unifypy.pyinstaller.config_builder import PyInstallerConfigBuilder
 from unifypy.utils.info_plist_updater import InfoPlistUpdater
-from unifypy.utils.macos_codesign import MacOSCodeSigner
+from unifypy.utils.macos_codesign import MacOSCodeSigner, resolve_codesign_identity
 from unifypy.utils.progress_callback_factory import ProgressCallbackFactory
 
 STAGE_NAME = "可执行文件构建"
@@ -100,7 +100,13 @@ class PyInstallerPlugin(BasePlugin):
             ctx.cache_manager.load_cached_hash(platform) if ctx.cache_manager else None
         )
 
-        if spec_file.exists() and current_hash and current_hash == stored_hash:
+        force_clean = bool(getattr(ctx.args, "clean", False))
+        if (
+            not force_clean
+            and spec_file.exists()
+            and current_hash
+            and current_hash == stored_hash
+        ):
             if ctx.progress:
                 ctx.progress.info(f"复用未变更配置: {spec_file}")
             return spec_file
@@ -115,6 +121,10 @@ class PyInstallerPlugin(BasePlugin):
         }
         if spec_input.get("icon"):
             spec_input = builder.convert_icon_for_platform(spec_input, ctx.project_dir)
+        if platform == "macos" and not spec_input.get("codesign_identity"):
+            resolved_identity = resolve_codesign_identity(ctx.config)
+            if resolved_identity:
+                spec_input["codesign_identity"] = resolved_identity
         platforms_map = ctx.config.merged_config.get("platforms")
         if isinstance(platforms_map, dict) and platforms_map:
             spec_input["platforms"] = platforms_map

@@ -894,13 +894,17 @@ pip install -e ".[dev]"
 构建安装包后可请求 Apple 公证（需 macOS + Xcode CLT 的 `notarytool`）：
 
 ```bash
+# 开发者证书签名（推荐通过环境变量传入，也可配在 macos.codesign_identity）
+export UNIFYPY_CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)"
+
+# Apple 公证凭据（环境变量或钥匙串 profile 二选一）
 export UNIFYPY_APPLE_ID="you@example.com"
 export UNIFYPY_TEAM_ID="TEAMID"
 export UNIFYPY_APPLE_PASSWORD="app-specific-password"
 # 或使用钥匙串 profile：
 # export UNIFYPY_NOTARY_PROFILE="AC_PASSWORD"
 
-unifypy . --config build.json --notarize
+unifypy . --config build.json --clean --notarize
 ```
 
 也可在配置中写：

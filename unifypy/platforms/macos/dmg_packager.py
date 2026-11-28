@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 from typing import Any, Dict, List
 
+from unifypy.utils.macos_codesign import MacOSCodeSigner, resolve_codesign_identity
+
 from ..base import BasePackager
 
 
@@ -48,6 +50,17 @@ class DMGPackager(BasePackager):
             command, self.stage_name, "创建 DMG 磁盘映像", 80, shell=False
         )
         if ok and output_path.exists():
+            identity = resolve_codesign_identity(self.config)
+            if identity:
+                signer = MacOSCodeSigner(verbose=bool(dmg_options.get("verbose", False)))
+                if signer.check_codesign_available():
+                    if not signer.sign_artifact(output_path, identity):
+                        if self.progress:
+                            self.progress.warning(
+                                f"DMG 开发者证书签名失败 ({identity})，公证可能无法通过"
+                            )
+                    elif self.progress:
+                        self.progress.info(f"已使用开发者证书签名 DMG: {output_path.name}")
             return True
 
         if self.progress:

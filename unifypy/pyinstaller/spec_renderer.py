@@ -19,6 +19,25 @@ def extract_macos_section(build_config: Dict[str, Any]) -> Dict[str, Any]:
     return direct if isinstance(direct, dict) else {}
 
 
+def to_spec_relative_path(path_value: Any, project_dir: Optional[Path]) -> Any:
+    """Convert in-project paths to POSIX paths relative to *project_dir* for portable .spec files."""
+    if not isinstance(path_value, str) or not path_value.strip() or project_dir is None:
+        return path_value
+    try:
+        base_dir = project_dir.resolve()
+        raw_path = Path(path_value)
+        resolved = raw_path.resolve() if raw_path.is_absolute() else (base_dir / raw_path).resolve()
+        return resolved.relative_to(base_dir).as_posix()
+    except (ValueError, OSError):
+        return path_value
+
+
+def _normalize_path_list(items: Any, project_dir: Optional[Path]) -> List[Any]:
+    if not isinstance(items, list):
+        return []
+    return [to_spec_relative_path(item, project_dir) for item in items]
+
+
 def _source_exists(source_path: str, project_dir: Optional[Path]) -> bool:
     if os.path.exists(source_path):
         return True
@@ -46,7 +65,8 @@ def resolve_mapping_tuples(
             dest_path if dest_path is not None else os.path.basename(source_path)
         )
         if _source_exists(source_path, project_dir):
-            tuples_list.append((source_path, resolved_dest))
+            spec_source = to_spec_relative_path(source_path, project_dir)
+            tuples_list.append((spec_source, resolved_dest))
         elif on_warning:
             on_warning(f"跳过不存在的资源路径: {source_path}")
     return tuples_list
@@ -72,16 +92,20 @@ def _render_analysis_block(
         project_dir=project_dir,
         on_warning=on_warning,
     )
+    spec_entry = to_spec_relative_path(entry_script, project_dir)
+    pathex = _normalize_path_list(spec_config.get("pathex", []), project_dir)
+    hookspath = _normalize_path_list(spec_config.get("additional_hooks_dir", []), project_dir)
+    runtime_hooks = _normalize_path_list(spec_config.get("runtime_hook", []), project_dir)
     return (
         "a = Analysis(\n"
-        f"    [{entry_script!r}],\n"
-        f"    pathex={spec_config.get('pathex', [])!r},\n"
+        f"    [{spec_entry!r}],\n"
+        f"    pathex={pathex!r},\n"
         f"    binaries={binaries!r},\n"
         f"    datas={datas!r},\n"
         f"    hiddenimports={spec_config.get('hidden_import', [])!r},\n"
-        f"    hookspath={spec_config.get('additional_hooks_dir', [])!r},\n"
+        f"    hookspath={hookspath!r},\n"
         "    hooksconfig={},\n"
-        f"    runtime_hooks={spec_config.get('runtime_hook', [])!r},\n"
+        f"    runtime_hooks={runtime_hooks!r},\n"
         f"    excludes={spec_config.get('exclude_module', [])!r},\n"
         "    win_no_prefer_redirects=False,\n"
         "    win_private_assemblies=False,\n"
@@ -91,7 +115,11 @@ def _render_analysis_block(
     )
 
 
-def _render_exe_block(spec_config: Dict[str, Any], app_name: str) -> str:
+def _render_exe_block(
+    spec_config: Dict[str, Any],
+    app_name: str,
+    project_dir: Optional[Path] = None,
+) -> str:
     is_onefile = bool(spec_config.get("onefile", False))
     if "windowed" in spec_config and spec_config["windowed"] is not None:
         console = not bool(spec_config["windowed"])
@@ -128,9 +156,15 @@ def _render_exe_block(spec_config: Dict[str, Any], app_name: str) -> str:
         ),
         ("target_arch", spec_config.get("target_architecture")),
         ("codesign_identity", spec_config.get("codesign_identity")),
-        ("entitlements_file", spec_config.get("osx_entitlements_file")),
-        ("icon", spec_config.get("icon")),
-        ("version", spec_config.get("version_file")),
+        (
+            "entitlements_file",
+            to_spec_relative_path(spec_config.get("osx_entitlements_file"), project_dir),
+        ),
+        ("icon", to_spec_relative_path(spec_config.get("icon"), project_dir)),
+        (
+            "version",
+            to_spec_relative_path(spec_config.get("version_file"), project_dir),
+        ),
     ]
     for param_name, param_value in optional_kwargs:
         if param_value is not None and param_value != "":
@@ -160,7 +194,11 @@ def _render_collect_block(spec_config: Dict[str, Any], app_name: str) -> str:
     )
 
 
-def _render_macos_bundle_block(spec_config: Dict[str, Any], app_name: str) -> str:
+def _render_macos_bundle_block(
+    spec_config: Dict[str, Any],
+    app_name: str,
+    project_dir: Optional[Path] = None,
+) -> str:
     macos_config = extract_macos_section(spec_config)
     bundle_id = macos_config.get(
         "bundle_identifier", f"com.example.{app_name.lower()}"
@@ -205,11 +243,12 @@ def _render_macos_bundle_block(spec_config: Dict[str, Any], app_name: str) -> st
     if macos_config.get("sandboxed"):
         info_plist["com.apple.security.app-sandbox"] = True
 
+    bundle_icon = to_spec_relative_path(spec_config.get("icon"), project_dir)
     return (
         "\napp = BUNDLE(\n"
         "    coll,\n"
         f"    name={f'{app_name}.app'!r},\n"
-        f"    icon={spec_config.get('icon')!r},\n"
+        f"    icon={bundle_icon!r},\n"
         f"    bundle_identifier={bundle_id!r},\n"
         f"    info_plist={info_plist!r},\n"
         ")"
@@ -233,14 +272,16 @@ def render_spec_file(
         project_dir=project_dir,
         on_warning=on_warning,
     )
-    exe_block = _render_exe_block(spec_config, app_name)
+    exe_block = _render_exe_block(spec_config, app_name, project_dir=project_dir)
 
     collect_block = ""
     bundle_block = ""
     if not spec_config.get("onefile", False):
         collect_block = _render_collect_block(spec_config, app_name)
         if current_platform == "macos":
-            bundle_block = _render_macos_bundle_block(spec_config, app_name)
+            bundle_block = _render_macos_bundle_block(
+                spec_config, app_name, project_dir=project_dir
+            )
 
     return (
         "# -*- mode: python ; coding: utf-8 -*-\n"

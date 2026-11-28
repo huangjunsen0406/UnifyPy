@@ -13,6 +13,7 @@ from unifypy.core import logutil
 from unifypy.core.config import extract_platform_section
 from unifypy.core.macos_permissions import CONFIG_TO_PLIST_MAPPING
 from unifypy.core.platforms import normalize_platform
+from unifypy.utils.macos_codesign import resolve_codesign_identity
 
 
 def _extract_macos_config(config_manager) -> Dict[str, Any]:
@@ -39,6 +40,7 @@ class MacOSPostProcessor:
         self.macos_codesigner = macos_codesigner
         self.pyinstaller_builder = pyinstaller_builder
         self.verbose: bool = verbose
+        self._active_config: Any = None
 
     @staticmethod
     def is_macos() -> bool:
@@ -80,7 +82,11 @@ class MacOSPostProcessor:
         if not self._update_info_plist(app_path, config_manager):
             logutil.warn("Info.plist 权限更新未完全成功，继续执行代码签名")
 
-        self._sign_app(app_path, project_dir)
+        self._active_config = config_manager
+        try:
+            self._sign_app(app_path, project_dir)
+        finally:
+            self._active_config = None
 
         if self.verbose:
             self._verify_info_plist(app_path, config_manager)
@@ -123,10 +129,19 @@ class MacOSPostProcessor:
             logutil.warn("codesign 不可用，跳过 macOS 代码签名")
             return
         entitlements_path = self._find_entitlements_file(app_path, project_dir)
-        if not self.macos_codesigner.sign_app_with_entitlements(
-            app_path, entitlements_path
-        ):
-            logutil.warn("macOS ad-hoc 代码签名失败，应用可能无法获取系统隐私权限")
+        identity = resolve_codesign_identity(self._active_config)
+        sign_ok = (
+            self.macos_codesigner.sign_app_with_entitlements(
+                app_path, entitlements_path, identity=identity
+            )
+            if identity
+            else self.macos_codesigner.sign_app_with_entitlements(
+                app_path, entitlements_path
+            )
+        )
+        if not sign_ok:
+            mode = identity or "ad-hoc"
+            logutil.warn(f"macOS 代码签名失败 ({mode})，应用可能无法获取系统隐私权限或通过公证")
 
     @staticmethod
     def _find_entitlements_file(
