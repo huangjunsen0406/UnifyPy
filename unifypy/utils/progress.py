@@ -1,448 +1,499 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""
-进度条管理系统 提供统一的进度显示和状态管理.
-"""
+"""Unified terminal and CI build output manager with TTY rolling tail and GitHub Actions groups."""
 
+import os
+import re
+import shlex
+import sys
+import threading
 import time
-from typing import Any, Dict
+from collections import deque
+from enum import Enum
+from pathlib import Path
+from typing import Any, Deque, Dict, Iterable, List, Optional, Set, Tuple, Union
 
-from rich.console import Console
+from rich import box
+from rich.console import Console, ConsoleOptions, RenderResult
+from rich.live import Live
 from rich.panel import Panel
-from rich.progress import (
-    BarColumn,
-    MofNCompleteColumn,
-    Progress,
-    ProgressColumn,
-    SpinnerColumn,
-    TaskID,
-    TextColumn,
-)
+from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
 
+from unifypy.utils.paths import calculate_path_size, format_bytes, format_duration
 
-class CustomTimeColumn(ProgressColumn):
-    """
-    自定义时间列，显示阶段用时.
-    """
+# Strip legacy leading emojis/bullets so callers never cause double prefixes.
+_LEADING_DECORATION_RE = re.compile(
+    r"^[\s•·✅❌⚠ℹ🔍🔨🔧📋🚀🔄🔐📜🗑🎉✨⏱📁💡🔌🔎\ufe0f]+"
+)
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
-    def __init__(self, progress_manager):
-        super().__init__()
-        self.progress_manager = progress_manager
+MAX_LIVE_TAIL_LINES = 5
+MAX_ERROR_TAIL_LINES = 20
 
-    def render(self, task):
-        """
-        渲染时间显示.
-        """
-        # 查找对应的阶段名称
-        stage_name = None
-        for name, task_id in self.progress_manager.tasks.items():
-            if task_id == task.id:
-                stage_name = name
-                break
 
-        if stage_name and stage_name in self.progress_manager.stage_start_times:
-            # 如果任务已完成（包括进度超过100%的情况），显示最终用时
-            if task.completed >= task.total or task.percentage >= 100:
-                if stage_name in self.progress_manager.stage_durations:
-                    duration = self.progress_manager.stage_durations[stage_name]
-                    return Text(
-                        self.progress_manager._format_duration(duration), style="green"
-                    )
-                else:
-                    # 如果还没有记录最终用时，计算当前用时
-                    current_time = time.time()
-                    elapsed = (
-                        current_time
-                        - self.progress_manager.stage_start_times[stage_name]
-                    )
-                    return Text(
-                        self.progress_manager._format_duration(elapsed), style="green"
-                    )
-            else:
-                # 如果任务进行中，显示实时用时
-                current_time = time.time()
-                elapsed = (
-                    current_time - self.progress_manager.stage_start_times[stage_name]
-                )
-                return Text(
-                    self.progress_manager._format_duration(elapsed), style="yellow"
-                )
+class OutputMode(Enum):
+    QUIET = "quiet"
+    VERBOSE = "verbose"
+    TTY_LIVE = "tty_live"
+    GITHUB_ACTIONS = "github_actions"
+    PLAIN_STREAM = "plain_stream"
 
-        return Text("0:00:00", style="dim")
+
+def clean_message(text: str) -> str:
+    """Remove leading decorative emojis, bullets, and whitespace from *text*."""
+    if not text:
+        return ""
+    cleaned = _LEADING_DECORATION_RE.sub("", str(text)).strip()
+    return cleaned if cleaned else str(text).strip()
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_ESCAPE_RE.sub("", text)
+
+
+def _format_command_for_display(command: Union[str, List[str]]) -> str:
+    if isinstance(command, str):
+        return command.strip()
+    formatted_parts: List[str] = []
+    for arg in command:
+        text = str(arg)
+        if not text:
+            formatted_parts.append('""')
+        elif any(ch.isspace() for ch in text) and not (
+            text.startswith('"') and text.endswith('"')
+        ):
+            formatted_parts.append(f'"{text}"')
+        else:
+            formatted_parts.append(
+                shlex.quote(text) if os.name != "nt" and " " in text else text
+            )
+    return " ".join(formatted_parts)
+
+
+class _LiveStageRenderable:
+    """Render active stage header + rolling 5-line subprocess tail in interactive TTYs."""
+
+    def __init__(self, manager: "ProgressManager", stage_name: str):
+        self._manager = manager
+        self._stage_name = stage_name
+        self._spinner = Spinner("dots", style="cyan")
+
+    def __rich_console__(
+        self, console: Console, options: ConsoleOptions
+    ) -> RenderResult:
+        start_ts = self._manager.stage_start_times.get(self._stage_name, time.time())
+        elapsed_str = format_duration(time.time() - start_ts)
+
+        with self._manager._lock:
+            step_hint = self._manager._active_step_hint
+            tail_snapshot = list(self._manager._tail_lines)
+
+        header = Text(no_wrap=True, overflow="ellipsis")
+        spinner_text = self._spinner.render(time.time())
+        if isinstance(spinner_text, Text):
+            header.append_text(spinner_text)
+        else:
+            header.append(str(spinner_text), style="cyan")
+        header.append(f" {self._stage_name}", style="bold")
+        if step_hint and step_hint != self._stage_name:
+            header.append(f" · {step_hint}", style="dim")
+        header.append(f"  {elapsed_str}", style="cyan")
+        yield header
+
+        for raw_line in tail_snapshot:
+            yield Text(f"  │ {raw_line}", style="dim", no_wrap=True, overflow="ellipsis")
 
 
 class ProgressManager:
+    """Single source of user-facing build stages, rolling subprocess output, and summaries.
+
+    Output modes:
+    - ``TTY_LIVE``: interactive terminal default — inline spinner + 5-line rolling tail
+      that collapses into a single ``✓ <stage> (time)`` line upon stage completion.
+    - ``GITHUB_ACTIONS``: wraps each stage in native ``::group::`` / ``::endgroup::`` so
+      logs stream live while running and auto-collapse into ``▸`` when finished.
+    - ``VERBOSE``: full non-erasing stream of stages, commands, and subprocess lines.
+    - ``PLAIN_STREAM``: non-TTY pipe / log file — concise static stage summary lines.
+    - ``QUIET``: suppresses stages/progress; prints only warnings, errors, and artifacts.
     """
-    统一的进度管理器.
-    """
 
-    def __init__(self, verbose: bool = False, quiet: bool = False):
-        """初始化进度管理器.
+    def __init__(
+        self,
+        verbose: bool = False,
+        quiet: bool = False,
+        *,
+        console: Optional[Console] = None,
+        is_tty: Optional[bool] = None,
+        github_actions: Optional[bool] = None,
+    ):
+        self.quiet: bool = bool(quiet)
+        self.verbose: bool = bool(verbose) and not self.quiet
 
-        Args:
-            verbose: 是否显示详细输出
-            quiet: 静默模式（降低进度输出；错误/警告仍显示）
-        """
-        # Do not set Console(quiet=True): that would suppress error panels too.
-        self.console = Console()
-        self.verbose = verbose and not quiet
-        self.quiet = quiet
-        self.current_stage = ""
-        self.started = False
-
-        # 创建进度条组件
-        self.custom_time_column = CustomTimeColumn(self)
-        self.progress = Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(complete_style="green", finished_style="green"),
-            TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
-            MofNCompleteColumn(),
-            self.custom_time_column,
-            console=self.console,
-            expand=True,
-            refresh_per_second=10,  # 每秒刷新10次，确保时间显示实时更新
+        in_github = (
+            os.environ.get("GITHUB_ACTIONS", "").lower() == "true"
+            if github_actions is None
+            else bool(github_actions)
         )
+        detected_tty = (
+            (sys.stdout.isatty() and not bool(os.environ.get("CI")) and not in_github)
+            if is_tty is None
+            else bool(is_tty)
+        )
+        self.is_tty: bool = detected_tty
 
-        self.tasks: Dict[str, TaskID] = {}
+        if self.quiet:
+            self.mode = OutputMode.QUIET
+        elif self.verbose:
+            self.mode = OutputMode.VERBOSE
+        elif in_github:
+            self.mode = OutputMode.GITHUB_ACTIONS
+        elif self.is_tty:
+            self.mode = OutputMode.TTY_LIVE
+        else:
+            self.mode = OutputMode.PLAIN_STREAM
+
+        if console is not None:
+            self.console = console
+        elif self.mode == OutputMode.TTY_LIVE:
+            self.console = Console(highlight=False)
+        else:
+            self.console = Console(soft_wrap=True, highlight=False)
+
+        self.current_stage: str = ""
+        self.started: bool = False
+        self._build_start_time: float = time.time()
+        self._last_step_message: str = ""
+        self._active_step_hint: str = ""
+        self._completed_stages: Set[str] = set()
+        self._reported_errors: Set[Tuple[str, str]] = set()
+        self._github_group_open: bool = False
+
+        self._lock = threading.Lock()
+        self._tail_lines: Deque[str] = deque(maxlen=MAX_LIVE_TAIL_LINES)
+        self._error_tail_lines: Deque[str] = deque(maxlen=MAX_ERROR_TAIL_LINES)
+        self._live: Optional[Live] = None
+
         self.stage_start_times: Dict[str, float] = {}
         self.stage_durations: Dict[str, float] = {}
-        self.stage_weights = {
-            "环境检查": 10,
-            "PyInstaller打包": 40,
-            "安装包生成": 40,
-            "验证和清理": 10,
-        }
 
-    def start(self):
-        """
-        启动进度显示.
-        """
-        if self.quiet:
-            self.started = False
-            return
-        if not self.verbose:
-            self.progress.start()
-            self._show_header()
-        self.started = True
+    @property
+    def _out_console(self) -> Console:
+        if self._live is not None:
+            return self._live.console
+        return self.console
 
-    def stop(self):
-        """
-        停止进度显示.
-        """
-        if self.quiet:
-            return
-        if not self.verbose:
-            self.progress.stop()
+    def start(self) -> None:
+        self._build_start_time = time.time()
+        self.started = not self.quiet
 
-    def _show_header(self):
-        """
-        显示程序头部信息.
-        """
-        header = Panel(
-            Text("🚀 UnifyPy 2.0 - 跨平台Python应用打包工具", style="bold blue"),
-            subtitle="正在打包您的应用程序...",
-            border_style="blue",
-        )
-        self.console.print(header)
-        self.console.print()
+    def stop(self) -> None:
+        self._stop_live_stage()
+        self._close_github_group()
+        self.started = False
+
+    def _stop_live_stage(self) -> None:
+        if self._live is not None:
+            try:
+                self._live.stop()
+            except Exception:
+                pass
+            self._live = None
+
+    def _close_github_group(self) -> None:
+        if self._github_group_open:
+            self.console.print("::endgroup::")
+            self._github_group_open = False
 
     def start_stage(
         self, stage_name: str, description: str = "", total: int = 100
-    ) -> TaskID:
-        """开始新的阶段.
+    ) -> None:
+        if self.current_stage == stage_name and stage_name not in self._completed_stages:
+            return
 
-        Args:
-            stage_name: 阶段名称
-            description: 阶段描述
-            total: 总进度值
+        self._stop_live_stage()
+        self._close_github_group()
 
-        Returns:
-            TaskID: 任务ID
-        """
         self.current_stage = stage_name
+        self._completed_stages.discard(stage_name)
         self.stage_start_times[stage_name] = time.time()
+        self._last_step_message = ""
+        with self._lock:
+            self._active_step_hint = clean_message(description) if description else ""
+            self._tail_lines.clear()
+            self._error_tail_lines.clear()
 
-        if self.quiet:
-            return None
+        if self.mode == OutputMode.QUIET:
+            return
+        if self.mode == OutputMode.GITHUB_ACTIONS:
+            self.console.print(f"::group::{stage_name}")
+            self._github_group_open = True
+            return
+        if self.mode == OutputMode.TTY_LIVE:
+            self._live = Live(
+                _LiveStageRenderable(self, stage_name),
+                console=self.console,
+                refresh_per_second=12,
+                transient=True,
+            )
+            self._live.start()
+            return
 
-        if self.verbose:
-            self.console.print(f"\n🔄 开始阶段: {stage_name}")
-            if description:
-                self.console.print(f"   {description}")
-            return None
-
-        display_name = f"{stage_name}: {description}" if description else stage_name
-        task_id = self.progress.add_task(display_name, total=total)
-        self.tasks[stage_name] = task_id
-
-        return task_id
+        self.console.print(f"\n[bold cyan]==>[/bold cyan] [bold]{stage_name}[/bold]")
 
     def update_stage(
         self,
         stage_name: str,
         advance: int = 1,
-        description: str = None,
+        description: Optional[str] = None,
         absolute: bool = False,
-    ):
-        """更新阶段进度.
-
-        Args:
-            stage_name: 阶段名称
-            advance: 进度增量或绝对进度值
-            description: 更新描述
-            absolute: 如果为True，advance表示绝对进度值；如果为False，表示增量
-        """
-        if self.quiet:
+    ) -> None:
+        if self.mode == OutputMode.QUIET or not description:
             return
 
-        if self.verbose and description:
-            self.console.print(f"   • {description}")
+        cleaned_desc = clean_message(description)
+        if not cleaned_desc or cleaned_desc == self._last_step_message:
+            return
+        self._last_step_message = cleaned_desc
+
+        if self.mode == OutputMode.TTY_LIVE:
+            with self._lock:
+                self._active_step_hint = cleaned_desc
             return
 
-        if stage_name in self.tasks:
-            task_id = self.tasks[stage_name]
-            if absolute:
-                # 绝对进度设置
-                if description:
-                    self.progress.update(
-                        task_id,
-                        completed=advance,
-                        description=f"{stage_name}: {description}",
-                    )
-                else:
-                    self.progress.update(task_id, completed=advance)
-            else:
-                # 增量进度更新
-                if description:
-                    self.progress.update(
-                        task_id,
-                        advance=advance,
-                        description=f"{stage_name}: {description}",
-                    )
-                else:
-                    self.progress.update(task_id, advance=advance)
+        if self.mode in (OutputMode.VERBOSE, OutputMode.GITHUB_ACTIONS):
+            self.console.print(f"  [dim]•[/dim] {cleaned_desc}")
 
-    def complete_stage(self, stage_name: str):
-        """完成阶段.
+    def feed_subprocess_line(self, line: str) -> None:
+        """Receive one live stdout/stderr line from a running external tool."""
+        cleaned = _strip_ansi(line).strip()
+        if not cleaned:
+            return
 
-        Args:
-            stage_name: 阶段名称
-        """
-        # 计算阶段耗时
-        if stage_name in self.stage_start_times:
-            duration = time.time() - self.stage_start_times[stage_name]
-            self.stage_durations[stage_name] = duration
-            duration_str = self._format_duration(duration)
+        with self._lock:
+            self._tail_lines.append(cleaned)
+            self._error_tail_lines.append(cleaned)
 
-            if self.quiet:
-                return
+        if self.mode == OutputMode.VERBOSE:
+            self.console.print(f"    [dim]│ {cleaned}[/dim]")
+        elif self.mode == OutputMode.GITHUB_ACTIONS:
+            self.console.print(f"    {cleaned}")
 
-            if self.verbose:
-                self.console.print(f"✅ 完成阶段: {stage_name} (用时: {duration_str})")
-                return
+    def complete_stage(self, stage_name: Optional[str] = None) -> None:
+        target_stage = stage_name or self.current_stage
+        if not target_stage or target_stage in self._completed_stages:
+            return
 
-            # 标记任务完成，时间显示由自定义时间列处理
-            if stage_name in self.tasks:
-                task_id = self.tasks[stage_name]
-                self.progress.update(task_id, completed=100)
-        else:
-            if self.quiet:
-                return
-            if self.verbose:
-                self.console.print(f"✅ 完成阶段: {stage_name}")
-                return
+        self._completed_stages.add(target_stage)
+        self._last_step_message = ""
+        self._stop_live_stage()
+        self._close_github_group()
 
-            if stage_name in self.tasks:
-                task_id = self.tasks[stage_name]
-                self.progress.update(task_id, completed=100)
+        start_time = self.stage_start_times.get(target_stage)
+        duration_suffix = ""
+        if start_time is not None:
+            elapsed = time.time() - start_time
+            self.stage_durations[target_stage] = elapsed
+            duration_suffix = f" [dim]({format_duration(elapsed)})[/dim]"
 
-    def on_error(self, error: Exception, stage: str, details: str = ""):
-        """错误处理.
+        if self.mode == OutputMode.QUIET:
+            return
 
-        Args:
-            error: 异常对象
-            stage: 发生错误的阶段
-            details: 错误详情
-        """
-        # Stop progress bar only if it was started (quiet mode never starts it)
-        if not self.verbose and not self.quiet and self.started:
-            self.progress.stop()
+        indent = "" if self.mode in (OutputMode.TTY_LIVE, OutputMode.GITHUB_ACTIONS) else "  "
+        self.console.print(f"{indent}[green]✓[/green] {target_stage}完成{duration_suffix}")
 
-        # 显示错误信息（quiet 模式仍输出错误）
-        error_panel = Panel(
-            f"[red]❌ 错误发生在 {stage}[/red]\n\n"
-            f"[yellow]错误信息:[/yellow] {str(error)}\n"
-            f"{details if details else ''}",
-            title="[red]打包失败[/red]",
-            border_style="red",
+    def command(self, cmd: Union[str, List[str]]) -> None:
+        """Display an executed external command."""
+        if self.mode == OutputMode.QUIET:
+            return
+        display_cmd = _format_command_for_display(cmd)
+        if self.mode == OutputMode.TTY_LIVE:
+            with self._lock:
+                self._tail_lines.append(f"$ {display_cmd}")
+            return
+        if self.mode in (OutputMode.VERBOSE, OutputMode.GITHUB_ACTIONS):
+            self.console.print(f"  [dim]$ {display_cmd}[/dim]")
+
+    def info(self, message: str) -> None:
+        if self.mode == OutputMode.QUIET:
+            return
+        cleaned = clean_message(message)
+        if not cleaned or cleaned == self._last_step_message:
+            return
+        self._last_step_message = cleaned
+
+        if self.mode == OutputMode.TTY_LIVE:
+            with self._lock:
+                self._tail_lines.append(cleaned)
+            return
+        if self.mode in (OutputMode.VERBOSE, OutputMode.GITHUB_ACTIONS):
+            self.console.print(f"  [cyan]•[/cyan] {cleaned}")
+
+    def success(self, message: str) -> None:
+        if self.mode == OutputMode.QUIET:
+            return
+        cleaned = clean_message(message)
+        if not cleaned:
+            return
+        self._out_console.print(f"  [green]✓[/green] {cleaned}")
+
+    def warning(self, message: str) -> None:
+        cleaned = clean_message(message)
+        if not cleaned:
+            return
+        self._out_console.print(f"  [yellow]![/yellow] [yellow]{cleaned}[/yellow]")
+
+    def on_error(self, error: Exception, stage: str = "", details: str = "") -> None:
+        error_text = clean_message(str(error))
+        stage_label = stage or self.current_stage or "构建"
+        dedup_key = (stage_label, error_text)
+        if dedup_key in self._reported_errors:
+            return
+        self._reported_errors.add(dedup_key)
+
+        with self._lock:
+            tail_context = list(self._error_tail_lines)
+
+        self._stop_live_stage()
+        self._close_github_group()
+
+        if not details and tail_context:
+            details = "[dim]最近子进程输出:[/dim]\n" + "\n".join(tail_context[-12:])
+
+        suggestions = self.build_error_suggestions(error, stage_label, details=details)
+
+        if self.mode == OutputMode.GITHUB_ACTIONS:
+            self.console.print(f"::error title={stage_label}::{error_text}")
+
+        if self.mode != OutputMode.TTY_LIVE:
+            self.console.print(
+                f"\n[bold red]✗ 构建失败 [{stage_label}][/bold red]: {error_text}"
+            )
+            if details:
+                for line in details.strip().splitlines():
+                    self.console.print(f"  {line}")
+            if suggestions:
+                self.console.print("  [yellow]排查建议:[/yellow]")
+                for hint in suggestions:
+                    self.console.print(f"    {hint}")
+            return
+
+        body_parts = [f"[red]✗ {stage_label}[/red]\n[bold]{error_text}[/bold]"]
+        if details:
+            body_parts.append(details.strip())
+        if suggestions:
+            body_parts.append("[yellow]排查建议:[/yellow]\n" + "\n".join(suggestions))
+
+        self.console.print(
+            Panel(
+                "\n\n".join(body_parts),
+                title="[red]构建失败[/red]",
+                border_style="red",
+            )
         )
-        self.console.print(error_panel)
-
-        # 提供解决建议（传入 details，便于识别 non-empty dist 等线索）
-        self._show_error_suggestions(error, stage, details=details)
 
     @staticmethod
     def build_error_suggestions(
         error: Exception, stage: str, details: str = ""
-    ) -> list:
-        """Build user-facing recovery hints for a failed stage.
+    ) -> List[str]:
+        """Build actionable recovery hints for a failed build stage."""
+        suggestions: List[str] = []
+        error_lower = str(error).lower()
+        details_lower = (details or "").lower()
+        combined = f"{error_lower}\n{details_lower}"
 
-        Non-empty dist / COLLECT failures must suggest ``--clean``, not a
-        misleading PyInstaller upgrade.
-        """
-        suggestions = []
-        error_str = str(error).lower()
-        details_str = (details or "").lower()
-        combined = f"{error_str}\n{details_str}"
+        if "permission" in error_lower or "access" in error_lower:
+            suggestions.append("• 检查输出目录或目标文件的读写权限")
 
-        if "permission" in error_str or "access" in error_str:
-            suggestions.append("• 尝试以管理员权限运行")
-            suggestions.append("• 检查文件/目录权限设置")
+        if "not found" in error_lower or "command not found" in error_lower:
+            suggestions.append("• 确认所需打包工具已安装并位于 PATH 中")
 
-        if "not found" in error_str or "command not found" in error_str:
-            suggestions.append("• 检查相关工具是否已安装")
-            suggestions.append("• 确认PATH环境变量设置正确")
-
-        # Non-empty dist / COLLECT dir: prefer --clean, not "upgrade PyInstaller"
-        non_empty_dist = (
-            "is not empty" in combined
-            or "not empty" in combined
-            or "remove the output directory" in combined
-            or "输出目录非空" in combined
-            or "非空" in error_str
-        )
-        if non_empty_dist or "--clean" in error_str:
-            suggestions.append(
-                "• 使用 `unifypy <project_dir> --clean` 清理输出目录后重试"
+        is_non_empty_dist = any(
+            token in combined
+            for token in (
+                "is not empty",
+                "not empty",
+                "remove the output directory",
+                "输出目录非空",
             )
-            suggestions.append(
-                "• UnifyPy 默认对 pyinstaller 传入 `-y`；若仍失败请确认未绕过 UnifyPy 直接调用"
-            )
-        elif "pyinstaller" in error_str or "pyinstaller" in stage.lower():
-            suggestions.append(
-                "• 尝试升级PyInstaller: pip install --upgrade pyinstaller"
-            )
-            suggestions.append("• 检查Python依赖是否完整")
+        ) or ("非空" in error_lower)
+
+        if is_non_empty_dist or "--clean" in error_lower:
+            suggestions.append("• 使用 `unifypy <project_dir> --clean` 清理输出目录后重试")
+            suggestions.append("• UnifyPy 默认传入 `pyinstaller -y`，请确认未直接调用外部裸命令")
+        elif "pyinstaller" in error_lower or "pyinstaller" in stage.lower():
+            suggestions.append("• 尝试升级 PyInstaller: pip install --upgrade pyinstaller")
+            suggestions.append("• 使用 `--verbose` 查看缺失依赖或隐藏导入模块")
 
         if stage == "环境检查":
-            suggestions.append("• 确认配置文件格式正确")
-            suggestions.append("• 检查项目目录结构")
+            suggestions.append("• 检查 build.json 配置字段与项目入口文件路径")
 
         return suggestions
 
-    def _show_error_suggestions(self, error: Exception, stage: str, details: str = ""):
-        """显示错误解决建议."""
-        suggestions = self.build_error_suggestions(error, stage, details=details)
-        if suggestions:
-            suggestion_text = "\n".join(suggestions)
-            suggestion_panel = Panel(
-                suggestion_text,
-                title="[yellow]💡 解决建议[/yellow]",
-                border_style="yellow",
+    @staticmethod
+    def _iter_artifact_entries(
+        output_info: Dict[str, Any]
+    ) -> Iterable[Tuple[str, str]]:
+        for artifact_kind, value in output_info.items():
+            if isinstance(value, (list, tuple)):
+                for item in value:
+                    if item:
+                        yield artifact_kind, str(item)
+            elif value:
+                yield artifact_kind, str(value)
+
+    def show_success(self, output_info: Dict[str, Any]) -> None:
+        self._stop_live_stage()
+        self._close_github_group()
+
+        entries = list(self._iter_artifact_entries(output_info))
+        if self.mode == OutputMode.QUIET:
+            for artifact_kind, file_path in entries:
+                self.console.print(f"{artifact_kind}: {file_path}")
+            return
+
+        total_elapsed = format_duration(time.time() - self._build_start_time)
+        rows: List[Tuple[str, str, str]] = []
+        for artifact_kind, file_path in entries:
+            try:
+                size_str = format_bytes(calculate_path_size(Path(file_path)))
+            except OSError:
+                size_str = "-"
+            rows.append((artifact_kind, file_path, size_str))
+
+        if self.mode != OutputMode.TTY_LIVE:
+            self.console.print(
+                f"\n[bold green]✓ 构建成功[/bold green] [dim](总用时 {total_elapsed})[/dim]"
             )
-            self.console.print(suggestion_panel)
-
-    def show_success(self, output_info: Dict[str, Any]):
-        """显示成功信息.
-
-        Args:
-            output_info: 输出信息字典
-        """
-        if not self.verbose and not self.quiet and self.started:
-            self.progress.stop()
-
-        # quiet: 仅简要列出产物路径
-        if self.quiet:
-            for item_type, file_path in output_info.items():
-                if isinstance(file_path, str) and file_path:
-                    self.console.print(f"{item_type}: {file_path}")
+            kind_width = max((len(k) for k, _, _ in rows), default=4)
+            for artifact_kind, file_path, size_str in rows:
+                padding = " " * max(1, (kind_width - len(artifact_kind)) * 2 + 2)
+                self.console.print(
+                    f"  [cyan]{artifact_kind}[/cyan]{padding}{file_path}  [yellow]({size_str})[/yellow]"
+                )
             return
 
-        # 创建结果表格
+        if not rows:
+            self.console.print(
+                f"\n[bold green]✓ 构建成功[/bold green] [dim](总用时 {total_elapsed})[/dim]"
+            )
+            return
+
         table = Table(
-            title="🎉 打包成功完成！", show_header=True, header_style="bold green"
+            title=f"✓ 构建成功 (总用时 {total_elapsed})",
+            title_style="bold green",
+            box=box.SIMPLE_HEAD,
+            show_header=True,
+            header_style="bold",
+            pad_edge=False,
         )
-        table.add_column("类型", style="cyan")
-        table.add_column("文件路径", style="green")
-        table.add_column("大小", style="yellow")
+        table.add_column("类型", style="cyan", no_wrap=True)
+        table.add_column("产物路径", style="green", overflow="fold")
+        table.add_column("大小", style="yellow", justify="right", no_wrap=True)
 
-        for item_type, file_path in output_info.items():
-            if isinstance(file_path, str) and file_path:
-                try:
-                    size = self._format_size(self._path_size(file_path))
-                    table.add_row(item_type, file_path, size)
-                except Exception:
-                    table.add_row(item_type, file_path, "未知")
+        for artifact_kind, file_path, size_str in rows:
+            table.add_row(artifact_kind, file_path, size_str)
 
+        self.console.print()
         self.console.print(table)
-        self.console.print(
-            "\n[green]✨ 打包完成！您可以分发这些文件给用户使用。[/green]"
-        )
-
-    def _path_size(self, file_path: str) -> int:
-        """Total size of a file, or recursive size of a directory (.app, onedir)."""
-        import os
-        from pathlib import Path
-
-        path = Path(file_path)
-        if path.is_file():
-            return path.stat().st_size
-        if path.is_dir():
-            total = 0
-            for root, _dirs, files in os.walk(path):
-                for name in files:
-                    try:
-                        total += os.path.getsize(os.path.join(root, name))
-                    except OSError:
-                        continue
-            return total
-        return path.stat().st_size
-
-    def _format_size(self, size: int) -> str:
-        """
-        格式化文件大小.
-        """
-        for unit in ["B", "KB", "MB", "GB"]:
-            if size < 1024.0:
-                return f"{size:.1f} {unit}"
-            size /= 1024.0
-        return f"{size:.1f} TB"
-
-    def _format_duration(self, duration: float) -> str:
-        """
-        格式化持续时间.
-        """
-        if duration < 1:
-            return f"{duration*1000:.0f}ms"
-        elif duration < 60:
-            return f"{duration:.1f}s"
-        else:
-            minutes = int(duration // 60)
-            seconds = duration % 60
-            return f"{minutes}m{seconds:.1f}s"
-
-    def info(self, message: str):
-        """
-        显示信息（quiet 下不输出进度类 info；verbose 才打印）.
-        """
-        if self.quiet:
-            return
-        if self.verbose:
-            self.console.print(f"ℹ️  {message}")
-
-    def warning(self, message: str):
-        """
-        显示警告（quiet 仍输出）.
-        """
-        self.console.print(f"[yellow]⚠️  {message}[/yellow]")
-
-    def success(self, message: str):
-        """
-        显示成功信息.
-        """
-        if self.quiet:
-            return
-        self.console.print(f"[green]✅ {message}[/green]")

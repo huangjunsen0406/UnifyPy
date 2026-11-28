@@ -118,25 +118,31 @@ UnifyPy 的 `windows.inno_setup` 配置会转换为 Inno Setup 脚本（.iss 文
 | `require_admin` | boolean | 需要管理员权限 | `[Setup] PrivilegesRequired` |
 | `wizard_style` | string | 向导样式 | `[Setup] WizardStyle` |
 | `uninstall_display_name` | string | 卸载程序显示名称 | `[Setup] UninstallDisplayName` |
+| `create_desktop_icon` | boolean | 创建桌面快捷方式 | `[Tasks]` / `[Icons]` |
+| `create_start_menu_icon` | boolean | 创建开始菜单快捷方式 | `[Icons]` |
+| `run_after_install` | boolean | 安装完成后提示立即运行应用 | `[Run]` |
 
 #### 示例配置
 
 ```json
 {
-  "windows": {
-    "inno_setup": {
-      "app_id": "{A1B2C3D4-E5F6-7890-ABCD-123456789012}",
-      "app_url": "https://example.com",
-      "app_support_url": "https://example.com/support",
-      "license_file": "LICENSE.txt",
-      "setup_icon": "assets/installer.ico",
-      "compression": "lzma2",
-      "solid_compression": true,
-      "require_admin": false,
-      "wizard_style": "modern",
-      "languages": ["english", "chinesesimplified"],
-      "create_desktop_icon": true,
-      "create_start_menu_icon": true
+  "platforms": {
+    "windows": {
+      "inno_setup": {
+        "app_id": "{A1B2C3D4-E5F6-7890-ABCD-123456789012}",
+        "app_url": "https://example.com",
+        "app_support_url": "https://example.com/support",
+        "license_file": "LICENSE.txt",
+        "setup_icon": "assets/installer.ico",
+        "compression": "lzma2",
+        "solid_compression": true,
+        "require_admin": false,
+        "wizard_style": "modern",
+        "languages": ["english", "chinesesimplified"],
+        "create_desktop_icon": true,
+        "create_start_menu_icon": true,
+        "run_after_install": true
+      }
     }
   }
 }
@@ -188,10 +194,12 @@ UnifyPy 的 `platforms.macos` 配置会更新生成的 .app 包中的 Info.plist
 
 ```json
 {
-  "macos": {
-    "microphone_usage_description": "需要访问麦克风进行录音",
-    "camera_usage_description": "需要访问摄像头进行拍照",
-    "location_usage_description": "需要访问位置信息提供服务"
+  "platforms": {
+    "macos": {
+      "microphone_usage_description": "需要访问麦克风进行录音",
+      "camera_usage_description": "需要访问摄像头进行拍照",
+      "location_usage_description": "需要访问位置信息提供服务"
+    }
   }
 }
 ```
@@ -235,10 +243,14 @@ UnifyPy 的 `platforms.linux.deb` 配置会生成 DEBIAN/control 文件。
 | `depends` | array | 依赖包列表 | `Depends` |
 | `recommends` | array | 推荐包列表 | `Recommends` |
 | `suggests` | array | 建议包列表 | `Suggests` |
+| `conflicts` | array | 冲突包列表 | `Conflicts` |
 | `section` | string | 软件分类 | `Section` |
 | `priority` | string | 优先级 | `Priority` |
-| `description` | string | 简短描述 | `Description` |
-| `long_description` | string | 详细描述 | `Description`（多行） |
+| `description` | string | 应用描述 | `Description` |
+| `homepage` | string | 项目主页 | `Homepage` |
+| `create_desktop_file` | boolean | 是否生成 `.desktop` 快捷方式 | 桌面入口文件 |
+| `categories` | string / array | 桌面分类（如 `"Utility;"`） | `.desktop Categories` |
+| `preinst_script` | string | 安装前脚本 | `preinst` 文件 |
 | `postinst_script` | string | 安装后脚本 | `postinst` 文件 |
 | `prerm_script` | string | 卸载前脚本 | `prerm` 文件 |
 | `postrm_script` | string | 卸载后脚本 | `postrm` 文件 |
@@ -247,20 +259,22 @@ UnifyPy 的 `platforms.linux.deb` 配置会生成 DEBIAN/control 文件。
 
 ```json
 {
-  "linux": {
-    "deb": {
-      "package": "myapp",
-      "maintainer": "Developer <dev@example.com>",
-      "depends": [
-        "python3 (>= 3.8)",
-        "python3-pip",
-        "libgtk-3-0"
-      ],
-      "recommends": ["git", "curl"],
-      "section": "utils",
-      "priority": "optional",
-      "description": "我的应用程序",
-      "postinst_script": "#!/bin/bash\necho '安装完成'\nldconfig"
+  "platforms": {
+    "linux": {
+      "deb": {
+        "package": "myapp",
+        "maintainer": "Developer <dev@example.com>",
+        "depends": [
+          "python3 (>= 3.8)",
+          "python3-pip",
+          "libgtk-3-0"
+        ],
+        "recommends": ["git", "curl"],
+        "section": "utils",
+        "priority": "optional",
+        "description": "我的应用程序",
+        "postinst_script": "echo '安装完成'\nldconfig"
+      }
     }
   }
 }
@@ -275,13 +289,15 @@ UnifyPy 的 `platforms.linux.rpm` 配置会生成 RPM spec 文件。
 | 配置项 | 类型 | 说明 | spec 文件字段 |
 |--------|------|------|--------------|
 | `name` | string | 包名（必需） | `Name` |
-| `summary` | string | 简短摘要 | `Summary` |
-| `license` | string | 许可证 | `License` |
+| `release` | string | 发布序号（默认 `"1"`） | `Release` |
+| `summary` | string | 简短摘要（必需） | `Summary` |
+| `license` | string | 许可证（必需） | `License` |
 | `url` | string | 项目主页 | `URL` |
+| `packager` | string | 打包者标识 | `%changelog` |
 | `requires` | array | 依赖包列表 | `Requires` |
 | `build_requires` | array | 编译依赖 | `BuildRequires` |
-| `group` | string | 软件组 | `Group` |
 | `description` | string | 详细描述 | `%description` |
+| `pre_script` | string | 安装前脚本 | `%pre` |
 | `post_script` | string | 安装后脚本 | `%post` |
 | `preun_script` | string | 卸载前脚本 | `%preun` |
 | `postun_script` | string | 卸载后脚本 | `%postun` |
@@ -290,16 +306,17 @@ UnifyPy 的 `platforms.linux.rpm` 配置会生成 RPM spec 文件。
 
 ```json
 {
-  "linux": {
-    "rpm": {
-      "name": "myapp",
-      "summary": "我的应用程序",
-      "license": "MIT",
-      "url": "https://example.com",
-      "requires": ["python3 >= 3.8", "python3-pip"],
-      "group": "Applications/Utilities",
-      "description": "详细的应用描述",
-      "post_script": "echo '安装完成'\nldconfig"
+  "platforms": {
+    "linux": {
+      "rpm": {
+        "name": "myapp",
+        "summary": "我的应用程序",
+        "license": "MIT",
+        "url": "https://example.com",
+        "requires": ["python3 >= 3.10"],
+        "description": "详细的应用描述",
+        "post_script": "echo '安装完成'\nldconfig"
+      }
     }
   }
 }
@@ -313,11 +330,13 @@ UnifyPy 的 `platforms.linux.appimage` 配置用于生成 AppImage 便携格式�
 
 | 配置项 | 类型 | 说明 |
 |--------|------|------|
-| `desktop_entry` | boolean | 是否生成 .desktop 文件 |
-| `categories` | array | 桌面分类 |
-| `mime_types` | array | 支持的 MIME 类型 |
-| `compression` | string | 压缩算法（gzip/xz） |
-| `update_information` | string | 自动更新信息 |
+| `name` | string | AppImage 内部桌面/图标标识名 |
+| `comment` | string | `.desktop` 应用简介 |
+| `categories` | string / array | 桌面分类（如 `"Utility;"` 或 `["Utility"]`） |
+| `terminal` | boolean | 是否在终端中运行 |
+| `generic_name` | string | 通用应用类型名称 |
+| `keywords` | string / array | 桌面搜索关键词 |
+| `icon` | string | 覆盖全局应用图标路径 |
 
 ### 官方文档
 
@@ -332,14 +351,12 @@ UnifyPy 的 `platforms.linux.appimage` 配置用于生成 AppImage 便携格式�
 
 ## 📝 配置示例文件
 
-项目中提供了多个完整的配置示例供参考：
+项目中提供了严格通过 JSON Schema 校验的配置示例供参考：
 
 | 文件 | 说明 |
 |------|------|
-| `build.json` | 基础配置示例 |
-| `build_multiformat.json` | 多格式打包配置示例 |
-| `build_comprehensive.json` | **完整功能演示**，包含所有可用配置项 |
-| `build_macos_permissions_example.json` | macOS 权限配置详细示例 |
+| `build.json` | 极简快速上手配置示例 |
+| `build_comprehensive.json` | **完整功能参考**，覆盖多平台多格式、macOS 权限与公证等选项 |
 
 **查看完整配置**：
 

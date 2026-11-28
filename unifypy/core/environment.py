@@ -1,501 +1,107 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""
-环境管理器 处理构建环境的准备和清理.
-支持现代化的规范化架构映射系统 (2024 标准)
-"""
+"""Host platform, CPU architecture, and installer filename conventions."""
 
+import locale
 import platform
 import subprocess
-import locale
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Optional
 
 from unifypy.core.platforms import normalize_arch, normalize_platform
 
-# Short platform prefixes used in internal_key / filenames (mac-arm64, win-x64).
+# Short platform prefixes used in modern artifact keys (e.g. mac-arm64, win-x64).
 _PLATFORM_SHORT = {
     "windows": "win",
     "macos": "mac",
     "linux": "linux",
 }
 
+# Format-specific architecture identifiers expected by native package managers.
+_FORMAT_ARCH_MAP = {
+    "x64": {
+        "deb": "amd64",
+        "rpm": "x86_64",
+        "appimage": "x86_64",
+        "dmg": "x86_64",
+        "exe": "x86_64",
+        "msi": "x86_64",
+    },
+    "arm64": {
+        "deb": "arm64",
+        "rpm": "aarch64",
+        "appimage": "aarch64",
+        "dmg": "aarch64",
+        "exe": "aarch64",
+        "msi": "aarch64",
+    },
+}
+
 
 class EnvironmentManager:
-    """
-    环境管理器 - 支持规范化架构映射和现代分发标准.
-
-    对外平台键: windows / macos / linux
-    内部架构键规范 (short form for filenames):
-    - win-x64, win-arm64
-    - mac-arm64, mac-x64
-    - linux-x64-glibc, linux-arm64-glibc
-    - linux-x64-musl, linux-arm64-musl
-    """
+    """Detect host OS/architecture and format platform-appropriate artifact names."""
 
     def __init__(self, project_dir: str):
-        """初始化环境管理器.
+        self.project_dir: Path = Path(project_dir).resolve()
+        self.current_platform: str = normalize_platform()
+        self.current_arch: str = platform.machine().lower()
+        self.normalized_arch: str = normalize_arch(self.current_arch)
+        self.c_runtime: Optional[str] = (
+            self._detect_linux_libc() if self.current_platform == "linux" else None
+        )
+        self.internal_key: str = self._build_internal_key()
 
-        Args:
-            project_dir: 项目目录
-        """
-        self.project_dir = Path(project_dir).resolve()
-        self.current_platform = self._detect_platform()
-        self.current_arch = self._detect_raw_architecture()
-        self.normalized_arch = self._normalize_architecture()
-        self.c_runtime = self._detect_c_runtime() if self.current_platform == "linux" else None
-        self.internal_key = self._generate_internal_key()
-
-    def _detect_platform(self) -> str:
-        """
-        检测当前平台 (windows / macos / linux).
-        """
-        return normalize_platform()
-
-    def _detect_raw_architecture(self) -> str:
-        """
-        检测原始架构标识.
-        """
-        return platform.machine().lower()
-
-    def _normalize_architecture(self) -> str:
-        """
-        将各种系统返回的机型字符串规范化为内部架构键.
-
-        Returns:
-            str: 规范化的架构标识 (x64, arm64)
-        """
-        return normalize_arch(self.current_arch)
-
-    def _detect_c_runtime(self) -> Optional[str]:
-        """
-        检测 Linux C 运行时 (glibc/musl).
-        
-        Returns:
-            str: 'glibc' 或 'musl'
-        """
-        if self.current_platform != "linux":
-            return None
-            
+    def _detect_linux_libc(self) -> str:
+        """Detect Linux C runtime ('musl' on Alpine-like systems, else 'glibc')."""
         try:
-            # 检测 ldd --version 是否包含 musl
             result = subprocess.run(
                 ["ldd", "--version"],
                 capture_output=True,
                 text=True,
-                encoding=locale.getpreferredencoding(False) or 'utf-8',
-                errors='replace',
-                timeout=5
+                encoding=locale.getpreferredencoding(False) or "utf-8",
+                errors="replace",
+                timeout=5,
             )
-            output = result.stderr.lower() + result.stdout.lower()
-            
-            if "musl" in output:
+            combined = f"{result.stdout}\n{result.stderr}".lower()
+            if "musl" in combined:
                 return "musl"
-            else:
-                return "glibc"  # 默认为 glibc (manylinux)
-                
-        except (subprocess.TimeoutExpired, subprocess.CalledProcessError, FileNotFoundError):
-            # 备用检测方法：检查 /lib/libc.musl* 文件
+            return "glibc"
+        except (OSError, subprocess.SubprocessError):
             try:
-                musl_files = list(Path("/lib").glob("libc.musl*"))
-                if musl_files:
+                if any(Path("/lib").glob("libc.musl*")):
                     return "musl"
-            except Exception:
+            except OSError:
                 pass
-
-            # 默认假设为 glibc
             return "glibc"
 
-    def _is_rosetta(self) -> bool:
-        """
-        检测是否在 macOS Rosetta 下运行.
-        
-        Returns:
-            bool: 是否在 Rosetta 下运行
-        """
-        if self.current_platform != "macos":
-            return False
-
-        try:
-            result = subprocess.run(
-                ["sysctl", "-in", "sysctl.proc_translated"],
-                capture_output=True,
-                text=True,
-                encoding=locale.getpreferredencoding(False) or 'utf-8',
-                errors='replace',
-                timeout=5
-            )
-            return result.stdout.strip() == "1"
-        except Exception:
-            return False
-
-    def _generate_internal_key(self) -> str:
-        """
-        生成规范化的内部架构键.
-
-        Returns:
-            str: 内部架构键 (如 mac-arm64, linux-x64-glibc)
-        """
-        short = _PLATFORM_SHORT.get(self.current_platform, self.current_platform)
-        base_key = f"{short}-{self.normalized_arch}"
-
-        # Linux 需要添加 C 运行时标识
-        if self.current_platform == "linux":
-            base_key += f"-{self.c_runtime}"
-
-        return base_key
+    def _build_internal_key(self) -> str:
+        short_os = _PLATFORM_SHORT.get(self.current_platform, self.current_platform)
+        if self.current_platform == "linux" and self.c_runtime:
+            return f"{short_os}-{self.normalized_arch}-{self.c_runtime}"
+        return f"{short_os}-{self.normalized_arch}"
 
     def get_internal_key(self) -> str:
-        """
-        获取当前环境的内部架构键.
-        
-        Returns:
-            str: 内部架构键
-        """
         return self.internal_key
 
-    def get_rosetta_info(self) -> Dict[str, Any]:
-        """
-        获取 Rosetta 相关信息.
-        
-        Returns:
-            Dict: Rosetta 信息
-        """
-        if self.current_platform != "macos":
-            return {"supported": False, "running": False}
-
-        is_rosetta = self._is_rosetta()
-        return {
-            "supported": True,
-            "running": is_rosetta,
-            "native_arch": "arm64" if self.normalized_arch == "x64" and is_rosetta else self.normalized_arch,
-            "recommendation": "建议下载 arm64 版本" if is_rosetta else f"使用 {self.normalized_arch} 版本"
-        }
-
     def get_arch_for_format(self, format_type: str) -> str:
-        """
-        根据打包格式获取标准化的架构名称 (仅支持 64 位).
-        
-        Args:
-            format_type: 打包格式 (deb, rpm, dmg, exe, zip)
-            
-        Returns:
-            str: 对应格式的架构名称
-        """
-        # 只支持 64 位架构
-        if self.normalized_arch == "x64":
-            if format_type in ["deb"]:
-                return "amd64"  # Debian/Ubuntu 包名
-            elif format_type in ["rpm"]:
-                return "x86_64"  # RPM 包名
-            elif format_type in ["dmg", "exe"]:
-                return "x86_64"  # 通用标准
-            else:
-                return "x86_64"
-        
-        elif self.normalized_arch == "arm64":
-            if format_type in ["deb"]:
-                return "arm64"  # Debian/Ubuntu 包名
-            elif format_type in ["rpm", "appimage"]:
-                return "aarch64"  # RPM/AppImage 包名
-            elif format_type in ["dmg", "exe"]:
-                return "aarch64"  # 通用标准
-            else:
-                return "arm64"
-        
-        else:
+        """Return the architecture label required by *format_type* (64-bit only)."""
+        arch_table = _FORMAT_ARCH_MAP.get(self.normalized_arch)
+        if arch_table is None:
             raise ValueError(f"不支持的架构: {self.normalized_arch}")
-
-    def get_package_filename_arch(self, format_type: str) -> str:
-        """
-        获取用于包文件名的架构标识.
-        
-        Args:
-            format_type: 打包格式
-            
-        Returns:
-            str: 用于文件名的架构标识
-        """
-        return self.get_arch_for_format(format_type)
+        default_arch = "x86_64" if self.normalized_arch == "x64" else "arm64"
+        return arch_table.get(format_type, default_arch)
 
     def get_modern_filename(self, app_name: str, version: str, format_type: str) -> str:
-        """
-        生成现代化的文件名 (使用内部架构键).
-        
-        Args:
-            app_name: 应用名称
-            version: 版本号
-            format_type: 文件格式 (zip, tar.gz, dmg, exe)
-            
-        Returns:
-            str: 现代化的文件名
-        """
-        # 使用内部架构键作为文件名的一部分
+        """Format artifact filename with short OS/arch key (e.g. app-1.0.0-mac-arm64.dmg)."""
         return f"{app_name}-{version}-{self.internal_key}.{format_type}"
 
-    def get_legacy_format_filename(self, app_name: str, version: str, format_type: str) -> str:
-        """
-        生成传统格式的文件名 (兼容现有系统).
-        
-        Args:
-            app_name: 应用名称  
-            version: 版本号
-            format_type: 打包格式 (deb, rpm)
-            
-        Returns:
-            str: 传统格式的文件名
-        """
+    def get_legacy_format_filename(
+        self, app_name: str, version: str, format_type: str
+    ) -> str:
+        """Format installer filename following traditional package manager conventions."""
         arch = self.get_arch_for_format(format_type)
-        
         if format_type == "deb":
             return f"{app_name}_{version}_{arch}.deb"
-        elif format_type == "rpm":
+        if format_type == "rpm":
             return f"{app_name}-{version}-1.{arch}.rpm"
-        
-        else:
-            return f"{app_name}-{version}-{arch}.{format_type}"
-
-    def is_supported_architecture(self) -> bool:
-        """
-        检查当前架构是否受支持 (仅 64 位).
-        
-        Returns:
-            bool: 是否支持当前架构
-        """
-        try:
-            # 如果可以成功规范化架构，则支持
-            self._normalize_architecture()
-            return True
-        except ValueError:
-            return False
-
-    def get_manylinux_tag(self) -> str:
-        """
-        获取 Python manylinux 标签 (2024 标准).
-        
-        Returns:
-            str: manylinux 标签
-        """
-        if self.current_platform != "linux":
-            return ""
-            
-        arch = self.get_arch_for_format("deb")  # 使用 DEB 格式的架构名
-        
-        if self.c_runtime == "musl":
-            # musllinux 标签 (Alpine 等)
-            return f"musllinux_1_2_{arch}"
-        else:
-            # manylinux 标签 (glibc)
-            # 2024 标准推荐使用 manylinux_2_28
-            return f"manylinux_2_28_{arch}"
-
-    def get_rust_target_triple(self) -> str:
-        """
-        获取 Rust 目标三元组.
-        
-        Returns:
-            str: Rust target triple
-        """
-        if self.current_platform == "linux":
-            if self.normalized_arch == "x64":
-                if self.c_runtime == "musl":
-                    return "x86_64-unknown-linux-musl"
-                else:
-                    return "x86_64-unknown-linux-gnu"
-            elif self.normalized_arch == "arm64":
-                if self.c_runtime == "musl":
-                    return "aarch64-unknown-linux-musl"
-                else:
-                    return "aarch64-unknown-linux-gnu"
-                    
-        elif self.current_platform == "macos":
-            if self.normalized_arch == "x64":
-                return "x86_64-apple-darwin"
-            elif self.normalized_arch == "arm64":
-                return "aarch64-apple-darwin"
-
-        elif self.current_platform == "windows":
-            if self.normalized_arch == "x64":
-                return "x86_64-pc-windows-msvc"
-            elif self.normalized_arch == "arm64":
-                return "aarch64-pc-windows-msvc"
-
-        raise ValueError(f"不支持的平台/架构组合: {self.current_platform}-{self.normalized_arch}")
-
-    def get_recommended_targets(self) -> Dict[str, str]:
-        """
-        获取推荐的打包目标 (2024 标准).
-        
-        Returns:
-            Dict: 推荐的打包目标
-        """
-        targets = {
-            "primary": self.internal_key,
-            "rust_triple": self.get_rust_target_triple(),
-        }
-        
-        if self.current_platform == "linux":
-            targets["manylinux"] = self.get_manylinux_tag()
-            
-        return targets
-
-    def get_platform_info(self) -> Dict[str, Any]:
-        """获取平台信息 (现代化版本).
-
-        Returns:
-            Dict[str, Any]: 平台信息字典
-        """
-        info = {
-            "platform": self.current_platform,
-            "raw_architecture": self.current_arch,
-            "normalized_architecture": self.normalized_arch,
-            "internal_key": self.internal_key,
-            "system": platform.system(),
-            "release": platform.release(),
-            "version": platform.version(),
-            "machine": platform.machine(),
-            "processor": platform.processor(),
-            "supported": self.is_supported_architecture(),
-        }
-        
-        # Linux 特定信息
-        if self.current_platform == "linux":
-            info.update({
-                "c_runtime": self.c_runtime,
-                "manylinux_tag": self.get_manylinux_tag(),
-            })
-        
-        # macOS 特定信息
-        if self.current_platform == "macos":
-            rosetta_info = self.get_rosetta_info()
-            info.update({
-                "rosetta": rosetta_info,
-            })
-        
-        # 添加推荐目标
-        info["recommended_targets"] = self.get_recommended_targets()
-        
-        return info
-
-    def check_prerequisites(self) -> Dict[str, bool]:
-        """检查构建前提条件 (现代化版本).
-
-        Returns:
-            Dict[str, bool]: 检查结果字典
-        """
-        results = {}
-
-        # 检查Python版本 (UnifyPy 2.0 要求 Python 3.8+)
-        import sys
-        python_version = sys.version_info
-        results["python_version"] = python_version >= (3, 8)
-
-        # 检查架构支持
-        results["architecture_supported"] = self.is_supported_architecture()
-
-        # 检查必要库
-        libraries = ["pyinstaller", "rich", "requests"]
-        for lib in libraries:
-            try:
-                __import__(lib)
-                results[lib] = True
-            except ImportError:
-                results[lib] = False
-
-        return results
-
-    def get_recommended_settings(self) -> Dict[str, Any]:
-        """获取推荐的平台设置 (现代化版本).
-
-        Returns:
-            Dict[str, Any]: 推荐设置
-        """
-        settings = {
-            "internal_key": self.internal_key,
-            "architecture": self.normalized_arch,
-        }
-
-        if self.current_platform == "windows":
-            settings.update({
-                "pyinstaller": {
-                    "windowed": True,
-                    "icon": "app.ico",
-                    "target_architecture": self.normalized_arch
-                },
-                "installer_type": "inno_setup",
-                "recommended_formats": ["exe"],
-            })
-        elif self.current_platform == "macos":
-            settings.update({
-                "pyinstaller": {
-                    "windowed": True,
-                    "osx_bundle_identifier": "com.example.app",
-                    "target_architecture": self.normalized_arch
-                },
-                "installer_type": "dmg",
-                "recommended_formats": ["dmg"],
-            })
-
-            # Rosetta 特殊建议
-            rosetta_info = self.get_rosetta_info()
-            if rosetta_info["running"]:
-                settings["rosetta_notice"] = "在 Rosetta 下运行，建议构建 arm64 和 universal2 版本"
-
-        elif self.current_platform == "linux":
-            settings.update({
-                "pyinstaller": {
-                    "strip": True,
-                    "target_architecture": self.normalized_arch
-                },
-                "installer_type": "deb",  # 默认推荐 DEB
-                "recommended_formats": ["deb"],
-                "c_runtime": self.c_runtime,
-                "manylinux_compatible": self.c_runtime == "glibc",
-            })
-
-        return settings
-
-    def get_build_recommendations(self) -> Dict[str, Any]:
-        """
-        获取 2024 年构建和发布建议.
-        
-        Returns:
-            Dict: 构建建议
-        """
-        recommendations = {
-            "primary_targets": [],
-            "optional_targets": [],
-            "naming_examples": {},
-            "compatibility_notes": []
-        }
-        
-        # 主要构建目标 (6 档标准)
-        if self.current_platform == "windows":
-            recommendations["primary_targets"] = ["win-x64", "win-arm64"]
-            recommendations["naming_examples"] = {
-                "modern": f"myapp-1.2.3-{self.internal_key}.zip",
-                "traditional": "myapp-1.2.3.exe"
-            }
-
-        elif self.current_platform == "macos":
-            recommendations["primary_targets"] = ["mac-arm64", "mac-x64"]
-            recommendations["optional_targets"] = ["mac-universal2"]
-            recommendations["naming_examples"] = {
-                "modern": f"myapp-1.2.3-{self.internal_key}.dmg",
-                "universal": "myapp-1.2.3-mac-universal2.dmg"
-            }
-
-        elif self.current_platform == "linux":
-            recommendations["primary_targets"] = [f"linux-{self.normalized_arch}-glibc", f"linux-{self.normalized_arch}-musl"]
-            
-            if self.c_runtime == "glibc":
-                recommendations["compatibility_notes"].append("优先 manylinux_2_28，老发行版需求时加 manylinux_2_17")
-            else:
-                recommendations["compatibility_notes"].append("Alpine 用户使用 musllinux 变体")
-                
-            recommendations["naming_examples"] = {
-                "modern": f"myapp-1.2.3-{self.internal_key}.tar.gz",
-                "deb": f"myapp_1.2.3_{self.get_arch_for_format('deb')}.deb",
-            }
-        
-        return recommendations
+        return f"{app_name}-{version}-{arch}.{format_type}"

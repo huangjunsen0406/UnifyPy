@@ -1,13 +1,13 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Small logging helpers for library-level messages without full logging setup."""
+"""Lightweight logging helpers for library modules with optional ProgressManager bridge."""
 
 import logging
 from typing import Optional
 
 logger = logging.getLogger("unifypy")
 
-_schema_missing_warned = False
+_schema_missing_logged = False
 
 
 def _has_handlers() -> bool:
@@ -15,7 +15,6 @@ def _has_handlers() -> bool:
 
 
 def info(msg: str) -> None:
-    """Emit an info message via the unifypy logger, with print fallback."""
     if _has_handlers():
         logger.info(msg)
     else:
@@ -23,12 +22,6 @@ def info(msg: str) -> None:
 
 
 def warn(msg: str) -> None:
-    """Emit a warning via the unifypy logger, with print fallback.
-
-    When neither the unifypy logger nor the root logger has handlers
-    (typical CLI without logging config), fall back to print so the
-    message is still visible.
-    """
     if _has_handlers():
         logger.warning(msg)
     else:
@@ -36,7 +29,6 @@ def warn(msg: str) -> None:
 
 
 def error(msg: str) -> None:
-    """Emit an error message via the unifypy logger, with print fallback."""
     if _has_handlers():
         logger.error(msg)
     else:
@@ -44,20 +36,34 @@ def error(msg: str) -> None:
 
 
 def debug(msg: str) -> None:
-    """Emit a debug message via the unifypy logger, with print fallback."""
     if _has_handlers():
         logger.debug(msg)
-    else:
+    elif logger.isEnabledFor(logging.DEBUG):
         print(f"调试: {msg}")
 
 
 def warn_once_schema_missing(msg: Optional[str] = None) -> None:
-    """Warn once when optional jsonschema is not installed."""
-    global _schema_missing_warned
-    if _schema_missing_warned:
+    """Record once at debug level when optional jsonschema is not installed."""
+    global _schema_missing_logged
+    if _schema_missing_logged:
         return
-    _schema_missing_warned = True
-    warn(
+    _schema_missing_logged = True
+    debug(
         msg
         or "未安装 jsonschema，跳过配置 JSON Schema 校验（可选: pip install unifypy[schema]）"
     )
+
+
+class ProgressLogHandler(logging.Handler):
+    """Bridge ``unifypy`` logger records into an active ``ProgressManager``."""
+
+    def __init__(self, progress_manager) -> None:
+        super().__init__(level=logging.INFO)
+        self.progress_manager = progress_manager
+
+    def emit(self, record: logging.LogRecord) -> None:
+        msg = self.format(record)
+        if record.levelno >= logging.WARNING:
+            self.progress_manager.warning(msg)
+        else:
+            self.progress_manager.info(msg)

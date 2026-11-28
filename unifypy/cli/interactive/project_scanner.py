@@ -1,126 +1,103 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""
-项目目录扫描器
-扫描项目中可打包的目录和文件
-"""
+"""Scan a Python project root for candidate data/asset directories."""
 
-from pathlib import Path
-from typing import List, Dict, Any
 import fnmatch
+from pathlib import Path
+from typing import Any, Dict, List
+
+from unifypy.utils.paths import calculate_path_size, format_bytes
 
 
 class ProjectScanner:
-    """项目目录扫描器"""
+    """Identify non-virtualenv, non-cache subdirectories suitable for PyInstaller add_data."""
 
-    # 排除的目录（不应该打包的）
     EXCLUDED_DIRS = {
-        '__pycache__', '.git', '.venv', 'venv', 'env', '.env',
-        'node_modules', '.idea', '.vscode', '.pytest_cache',
-        'build', 'dist', 'installer', '.DS_Store', '.eggs',
-        '*.egg-info', '.tox', '.mypy_cache', '.ruff_cache',
-        'htmlcov', '.coverage', '.cache', 'tmp', 'temp',
-        '.github', '.gitlab', '.svn', '.hg'
+        "__pycache__",
+        ".git",
+        ".venv",
+        "venv",
+        "env",
+        ".env",
+        "node_modules",
+        ".idea",
+        ".vscode",
+        ".pytest_cache",
+        "build",
+        "dist",
+        "installer",
+        ".DS_Store",
+        ".eggs",
+        "*.egg-info",
+        ".tox",
+        ".mypy_cache",
+        ".ruff_cache",
+        "htmlcov",
+        ".coverage",
+        ".cache",
+        "tmp",
+        "temp",
+        ".github",
+        ".gitlab",
+        ".svn",
+        ".hg",
+        ".unifypy",
+        ".unifypy_rollback",
     }
 
-    # 常见的数据目录（优先推荐）
     COMMON_DATA_DIRS = {
-        'assets', 'resources', 'data', 'static', 'public',
-        'models', 'libs', 'src', 'app', 'core', 'config',
-        'scripts', 'templates', 'locale', 'i18n', 'translations',
-        'media', 'images', 'sounds', 'fonts'
+        "assets",
+        "resources",
+        "data",
+        "static",
+        "public",
+        "models",
+        "libs",
+        "config",
+        "templates",
+        "locale",
+        "i18n",
+        "translations",
+        "media",
+        "images",
+        "sounds",
+        "fonts",
     }
 
     @classmethod
     def scan_directories(cls, project_dir: Path) -> List[Dict[str, Any]]:
-        """
-        扫描项目目录，返回可打包的目录列表
-
-        Args:
-            project_dir: 项目根目录
-
-        Returns:
-            目录列表，每个目录包含 value, label, hint, checked 字段
-        """
-        directories = []
-
-        # 遍历项目根目录的一级子目录
+        directories: List[Dict[str, Any]] = []
         try:
-            for item in sorted(project_dir.iterdir()):
-                if not item.is_dir():
-                    continue
+            entries = sorted(project_dir.iterdir())
+        except OSError:
+            return directories
 
-                dir_name = item.name
+        for item in entries:
+            if not item.is_dir() or cls._should_exclude(item.name):
+                continue
 
-                # 排除不应该打包的目录
-                if cls._should_exclude(dir_name):
-                    continue
-
-                # 判断是否是常见数据目录（推荐选中）
-                is_common = dir_name in cls.COMMON_DATA_DIRS
-
-                # 获取目录大小和文件数
-                size_info = cls._get_dir_info(item)
-
-                directories.append({
-                    'value': dir_name,
-                    'label': f"{dir_name}{'  (推荐)' if is_common else ''}",
-                    'hint': size_info,
-                    'checked': is_common  # 常见目录默认选中
-                })
-
-        except (OSError, PermissionError) as e:
-            print(f"⚠️  扫描目录时出错: {e}")
-
+            is_recommended = item.name in cls.COMMON_DATA_DIRS
+            directories.append(
+                {
+                    "value": item.name,
+                    "label": f"{item.name}{' (推荐)' if is_recommended else ''}",
+                    "hint": cls._summarize_directory(item),
+                    "checked": is_recommended,
+                }
+            )
         return directories
 
     @classmethod
     def _should_exclude(cls, dir_name: str) -> bool:
-        """判断目录是否应该排除"""
-        # 隐藏目录
-        if dir_name.startswith('.'):
+        if dir_name.startswith(".") or dir_name in cls.EXCLUDED_DIRS:
             return True
+        return any(fnmatch.fnmatch(dir_name, pat) for pat in cls.EXCLUDED_DIRS)
 
-        # 排除列表中的目录
-        if dir_name in cls.EXCLUDED_DIRS:
-            return True
-
-        # 匹配通配符
-        for pattern in cls.EXCLUDED_DIRS:
-            if fnmatch.fnmatch(dir_name, pattern):
-                return True
-
-        return False
-
-    @classmethod
-    def _get_dir_info(cls, dir_path: Path) -> str:
-        """获取目录信息（大小和文件数）"""
+    @staticmethod
+    def _summarize_directory(dir_path: Path) -> str:
         try:
-            file_count = 0
-            total_size = 0
-
-            # 遍历目录中的所有文件
-            for item in dir_path.rglob('*'):
-                if item.is_file():
-                    file_count += 1
-                    try:
-                        total_size += item.stat().st_size
-                    except (OSError, PermissionError):
-                        pass
-
-            # 格式化大小
-            size_str = cls._format_size(total_size)
-
-            return f"{file_count} files, {size_str}"
-
-        except (OSError, PermissionError):
+            file_count = sum(1 for child in dir_path.rglob("*") if child.is_file())
+            total_bytes = calculate_path_size(dir_path)
+            return f"{file_count} files, {format_bytes(total_bytes)}"
+        except OSError:
             return "inaccessible"
-
-    @classmethod
-    def _format_size(cls, size_bytes: int) -> str:
-        """格式化文件大小"""
-        for unit in ['B', 'KB', 'MB', 'GB']:
-            if size_bytes < 1024.0:
-                return f"{size_bytes:.1f}{unit}"
-            size_bytes /= 1024.0
-        return f"{size_bytes:.1f}TB"

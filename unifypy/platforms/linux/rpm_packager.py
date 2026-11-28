@@ -1,325 +1,265 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""
-Linux RPM 打包器 创建RedHat/CentOS/Fedora格式的安装包.
-"""
+"""RHEL/Fedora/CentOS (.rpm) installer packager using rpmbuild."""
 
+import datetime
 import os
 import shutil
+import tarfile
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List
 
 from ..base import BasePackager
+from .common import (
+    copy_application_payload,
+    detect_main_executable,
+    render_desktop_entry,
+    render_launcher_script,
+)
+
+_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_MONTHS = (
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+)
+
+
+def _rpm_changelog_date(date_val: datetime.date = None) -> str:
+    """Format an English RPM changelog date without mutating process-global locale."""
+    today = date_val or datetime.date.today()
+    return f"{_WEEKDAYS[today.weekday()]} {_MONTHS[today.month - 1]} {today.day:02d} {today.year}"
 
 
 class RPMPackager(BasePackager):
-    """
-    RPM 打包器.
-    """
+    """Build ``.rpm`` packages via ``rpmbuild``."""
 
     def get_supported_formats(self) -> List[str]:
-        """
-        获取支持的打包格式.
-        """
         return ["rpm"]
 
-    def can_package_format(self, format_type: str) -> bool:
-        """
-        检查是否支持指定格式.
-        """
-        return format_type in self.get_supported_formats()
+    def _resolve_summary(self, rpm_options: Dict[str, Any]) -> str:
+        if "summary" in rpm_options and rpm_options["summary"] is not None:
+            return str(rpm_options["summary"])
+        return str(
+            self.config.get("description")
+            or self.config.get("display_name")
+            or self.config.get("name")
+            or ""
+        )
+
+    def _resolve_license(self, rpm_options: Dict[str, Any]) -> str:
+        if "license" in rpm_options and rpm_options["license"] is not None:
+            return str(rpm_options["license"])
+        global_license = self.config.get("license")
+        if not global_license:
+            return ""
+        if os.path.isfile(str(global_license)):
+            return f"See {Path(str(global_license)).name}"
+        return str(global_license)
+
+    def _resolve_icon(self, rpm_options: Dict[str, Any]) -> str:
+        if "icon" in rpm_options:
+            return str(rpm_options.get("icon") or "")
+        return str(self.config.get("icon") or "")
 
     def package(self, format_type: str, source_path: Path, output_path: Path) -> bool:
-        """执行RPM打包.
-
-        Args:
-            format_type: 打包格式 (rpm)
-            source_path: PyInstaller生成的应用路径
-            output_path: 输出RPM文件路径
-
-        Returns:
-            bool: 打包是否成功
-        """
         if not self.can_package_format(format_type):
-            self.progress.on_error(
-                Exception(f"不支持的格式: {format_type}"), "Linux RPM打包"
-            )
+            if self.progress:
+                self.progress.on_error(
+                    ValueError(f"不支持的格式: {format_type}"), self.stage_name
+                )
             return False
 
-        # 获取RPM配置
-        rpm_config = self.get_format_config("rpm")
-
-        # 创建临时构建目录
+        rpm_options = self.get_format_config("rpm")
         with tempfile.TemporaryDirectory() as temp_dir:
-            build_root = Path(temp_dir)
-
-            # 创建RPM构建目录结构
-            rpmbuild_dir = build_root / "rpmbuild"
-            for subdir in ["BUILD", "RPMS", "SOURCES", "SPECS", "SRPMS"]:
+            rpmbuild_dir = Path(temp_dir) / "rpmbuild"
+            for subdir in ("BUILD", "RPMS", "SOURCES", "SPECS", "SRPMS"):
                 (rpmbuild_dir / subdir).mkdir(parents=True)
 
-            # 准备源文件
             sources_dir = rpmbuild_dir / "SOURCES"
-            self._prepare_sources(source_path, sources_dir, rpm_config)
+            main_exe = self._stage_source_tarball(source_path, sources_dir, rpm_options)
 
-            # RPM package name: prefer format-specific "name" field (must be ASCII for rpmbuild)
-            rpm_package_name = rpm_config.get("name", self.config.get("name", "myapp"))
+            rpm_pkg_name = rpm_options.get("name") or self.config.get("name", "myapp")
+            spec_file = rpmbuild_dir / "SPECS" / f"{rpm_pkg_name}.spec"
+            self._write_spec_file(spec_file, rpm_options, main_exe)
 
-            # 创建spec文件
-            spec_file = (
-                rpmbuild_dir / "SPECS" / f"{rpm_package_name}.spec"
-            )
-            self._create_spec_file(spec_file, rpm_config, sources_dir)
+            return self._build_rpm_package(rpmbuild_dir, spec_file, output_path)
 
-            # 构建RPM包
-            success = self._build_rpm_package(rpmbuild_dir, spec_file, output_path)
-
-            return success
-
-    def _prepare_sources(
-        self, source_path: Path, sources_dir: Path, config: Dict[str, Any]
-    ):
-        """
-        准备源文件.
-        """
-        # RPM package name: prefer format-specific "name" field (must be ASCII for rpmbuild)
-        package_name = config.get("name", self.config.get("name", "myapp"))
-        # Global app name used by PyInstaller for the executable
+    def _stage_source_tarball(
+        self, source_path: Path, sources_dir: Path, rpm_options: Dict[str, Any]
+    ) -> str:
+        package_name = rpm_options.get("name") or self.config.get("name", "myapp")
         global_name = self.config.get("name", "myapp")
         version = self.config.get("version", "1.0.0")
+        tarball_path = sources_dir / f"{package_name}-{version}.tar.gz"
 
-        # 创建源码目录
-        source_tarball = sources_dir / f"{package_name}-{version}.tar.gz"
+        main_exe = detect_main_executable(source_path, global_name)
+        with tempfile.TemporaryDirectory() as staging_root:
+            app_staging = Path(staging_root) / f"{package_name}-{version}"
+            copy_application_payload(source_path, app_staging, executable_name=main_exe)
+            with tarfile.open(tarball_path, "w:gz") as tar:
+                tar.add(app_staging, arcname=f"{package_name}-{version}")
 
-        # 创建临时目录用于打包
-        with tempfile.TemporaryDirectory() as temp_source_dir:
-            app_source_dir = Path(temp_source_dir) / f"{package_name}-{version}"
-            app_source_dir.mkdir()
-
-            if source_path.is_file():
-                # 单个可执行文件
-                shutil.copy2(source_path, app_source_dir / source_path.name)
-                (app_source_dir / source_path.name).chmod(0o755)
-            else:
-                # 目录 - 复制所有内容，并确保主可执行文件存在
-                main_executable = None
-                for item in source_path.iterdir():
-                    if item.is_file():
-                        shutil.copy2(item, app_source_dir / item.name)
-                        # 查找主可执行文件（使用全局名称匹配，因为 PyInstaller 用全局名构建）
-                        if item.name == global_name or item.stem == global_name:
-                            main_executable = app_source_dir / item.name
-                            main_executable.chmod(0o755)
-                    else:
-                        shutil.copytree(item, app_source_dir / item.name)
-
-                # 如果没有找到主可执行文件，查找第一个可执行文件
-                if not main_executable:
-                    for item in (app_source_dir).iterdir():
-                        if item.is_file() and os.access(item, os.X_OK):
-                            main_executable = item
-                            break
-
-            # 创建tar.gz文件
-            import tarfile
-
-            with tarfile.open(source_tarball, "w:gz") as tar:
-                tar.add(app_source_dir, arcname=f"{package_name}-{version}")
-
-        # 复制图标文件到 SOURCES 目录（作为 Source1）
-        icon_path = config.get("icon") or self.config.get("icon")
+        icon_path = self._resolve_icon(rpm_options)
         if icon_path and os.path.exists(icon_path):
-            icon_filename = Path(icon_path).name
-            shutil.copy2(icon_path, sources_dir / icon_filename)
+            shutil.copy2(icon_path, sources_dir / Path(icon_path).name)
 
-        # 复制其他源文件
-        extra_sources = config.get("extra_sources", [])
-        for extra_source in extra_sources:
+        for extra_source in rpm_options.get("extra_sources", ()):
             if os.path.exists(extra_source):
                 shutil.copy2(extra_source, sources_dir)
 
-    def _create_spec_file(
-        self, spec_file: Path, config: Dict[str, Any], sources_dir: Path
-    ):
-        """
-        创建RPM spec文件.
-        """
-        # RPM package name: prefer format-specific "name" field (must be ASCII for rpmbuild)
-        app_name = config.get("name", self.config.get("name", "myapp"))
-        # Global app name used by PyInstaller for the executable
-        global_name = self.config.get("name", "myapp")
-        version = self.config.get("version", "1.0.0")
-        release = config.get("release", "1")
+        return main_exe
 
-        # 使用环境管理器获取标准化的架构信息
+    def _write_spec_file(
+        self, spec_file: Path, rpm_options: Dict[str, Any], main_exe: str
+    ) -> None:
+        pkg_name = rpm_options.get("name") or self.config.get("name", "myapp")
+        display_name = self.config.get("display_name") or pkg_name
+        version = rpm_options.get("version") or self.config.get("version", "1.0.0")
+        release = rpm_options.get("release", "1")
         arch = self.env_manager.get_arch_for_format("rpm")
+        summary = self._resolve_summary(rpm_options) or display_name
+        license_label = self._resolve_license(rpm_options) or "Proprietary"
+        description = (
+            str(rpm_options["description"])
+            if "description" in rpm_options and rpm_options["description"] is not None
+            else str(self.config.get("description") or summary)
+        )
+        url = (
+            str(rpm_options["url"])
+            if "url" in rpm_options and rpm_options["url"] is not None
+            else str(self.config.get("url") or self.config.get("homepage") or "")
+        )
 
-        # 检查是否有图标文件
-        icon_path = config.get("icon") or self.config.get("icon")
-        has_icon = icon_path and os.path.exists(icon_path)
+        icon_path = self._resolve_icon(rpm_options)
+        has_icon = bool(icon_path and os.path.exists(icon_path))
+        icon_ext = Path(icon_path).suffix if has_icon else ""
+        create_desktop = bool(rpm_options.get("create_desktop_file", True))
 
-        # 构建 spec 文件头部
-        spec_content = f"""# 防御性定义 dist 宏（兼容老版本 RHEL）
-%{{!?dist: %{{define dist .el}}}}
-
-Name:           {app_name}
-Version:        {version}
-Release:        {release}%{{?dist}}
-Summary:        {config.get('summary', self.config.get('display_name', app_name))}
-
-License:        {config.get('license', 'Unknown')}
-URL:            {config.get('url', '')}
-Source0:        %{{name}}-%{{version}}.tar.gz
-"""
-
-        # 如果有图标，添加 Source1
+        lines = [
+            "%{!?dist: %{define dist .el}}",
+            "",
+            f"Name:           {pkg_name}",
+            f"Version:        {version}",
+            f"Release:        {release}%{{?dist}}",
+            f"Summary:        {summary}",
+            f"License:        {license_label}",
+            f"URL:            {url}",
+            "Source0:        %{name}-%{version}.tar.gz",
+        ]
         if has_icon:
-            icon_filename = Path(icon_path).name
-            spec_content += f"Source1:        {icon_filename}\n"
+            lines.append(f"Source1:        {Path(icon_path).name}")
+        lines.append(f"BuildArch:      {arch}")
 
-        spec_content += f"""
-BuildArch:      {arch}
-"""
+        for req in rpm_options.get("requires", ()):
+            lines.append(f"Requires:       {req}")
+        for build_req in rpm_options.get("build_requires", ()):
+            lines.append(f"BuildRequires:  {build_req}")
 
-        # 添加依赖
-        requires = config.get("requires", [])
-        if requires:
-            for req in requires:
-                spec_content += f"Requires:       {req}\n"
+        launcher_body = render_launcher_script(f"/opt/{pkg_name}", main_exe)
+        lines.extend(
+            [
+                "",
+                "%description",
+                description,
+                "",
+                "%prep",
+                "%setup -q",
+                "",
+                "%build",
+                "",
+                "%install",
+                "rm -rf $RPM_BUILD_ROOT",
+                f"mkdir -p $RPM_BUILD_ROOT/opt/{pkg_name}",
+                "mkdir -p $RPM_BUILD_ROOT/usr/local/bin",
+                f"cp -a . $RPM_BUILD_ROOT/opt/{pkg_name}/",
+                f"chmod +x $RPM_BUILD_ROOT/opt/{pkg_name}/{main_exe} 2>/dev/null || true",
+                f"cat > $RPM_BUILD_ROOT/usr/local/bin/{pkg_name} << 'LAUNCHER_EOF'",
+                launcher_body.rstrip("\n"),
+                "LAUNCHER_EOF",
+                f"chmod +x $RPM_BUILD_ROOT/usr/local/bin/{pkg_name}",
+            ]
+        )
 
-        build_requires = config.get("build_requires", [])
-        if build_requires:
-            for req in build_requires:
-                spec_content += f"BuildRequires:  {req}\n"
+        if create_desktop:
+            desktop_body = render_desktop_entry(
+                display_name=display_name,
+                exec_command=f"/usr/local/bin/{pkg_name}",
+                working_dir=f"/opt/{pkg_name}",
+                icon_name=pkg_name,
+                comment=description,
+                categories=rpm_options.get("categories", "Utility;"),
+                terminal=bool(rpm_options.get("terminal", False)),
+            )
+            lines.extend(
+                [
+                    "mkdir -p $RPM_BUILD_ROOT/usr/share/applications",
+                    f"cat > $RPM_BUILD_ROOT/usr/share/applications/{pkg_name}.desktop << 'DESKTOP_EOF'",
+                    desktop_body.rstrip("\n"),
+                    "DESKTOP_EOF",
+                ]
+            )
 
-        # 描述部分
-        spec_content += f"""
-%description
-{config.get('description', self.config.get('display_name', app_name))}
+        if has_icon:
+            lines.extend(
+                [
+                    "mkdir -p $RPM_BUILD_ROOT/usr/share/pixmaps",
+                    f"cp %{{SOURCE1}} $RPM_BUILD_ROOT/usr/share/pixmaps/{pkg_name}{icon_ext}",
+                ]
+            )
 
-%prep
-%setup -q
+        lines.extend(
+            [
+                "",
+                "%files",
+                "%defattr(-,root,root,-)",
+                f"/opt/{pkg_name}/*",
+                f"/usr/local/bin/{pkg_name}",
+            ]
+        )
+        if create_desktop:
+            lines.append(f"/usr/share/applications/{pkg_name}.desktop")
+        if has_icon:
+            lines.append(f"/usr/share/pixmaps/{pkg_name}{icon_ext}")
 
-%build
-# 不需要编译步骤，因为我们使用的是预编译的二进制文件
+        for phase in ("pre", "post", "preun", "postun"):
+            script_body = rpm_options.get(f"{phase}_script")
+            if script_body:
+                lines.extend(["", f"%{phase}", script_body])
 
-%install
-rm -rf $RPM_BUILD_ROOT
-mkdir -p $RPM_BUILD_ROOT/opt/{app_name}
-mkdir -p $RPM_BUILD_ROOT/usr/local/bin
-"""
+        packager_id = (
+            rpm_options.get("packager")
+            or self.config.get("publisher")
+            or "Unknown <unknown@example.com>"
+        )
+        lines.extend(
+            [
+                "",
+                "%changelog",
+                f"* {_rpm_changelog_date()} {packager_id} - {version}-{release}",
+                "- Package built by UnifyPy",
+            ]
+        )
 
-        # 安装文件
-        spec_content += f"""
-# 复制应用文件
-cp -a . $RPM_BUILD_ROOT/opt/{app_name}/
-
-# 确保主可执行文件有执行权限
-chmod +x $RPM_BUILD_ROOT/opt/{app_name}/{global_name} 2>/dev/null || true
-
-# 创建启动脚本
-cat > $RPM_BUILD_ROOT/usr/local/bin/{app_name} << 'LAUNCHER_EOF'
-#!/bin/bash
-# RPM 启动脚本
-SCRIPT_DIR=/opt/{app_name}
-export LD_LIBRARY_PATH="$SCRIPT_DIR/_internal:${{LD_LIBRARY_PATH}}"
-cd "$SCRIPT_DIR" || exit 1
-exec "$SCRIPT_DIR/{global_name}" "$@"
-LAUNCHER_EOF
-chmod +x $RPM_BUILD_ROOT/usr/local/bin/{app_name}
-"""
-
-        # 桌面文件
-        if config.get("create_desktop_file", True):
-            spec_content += f"""
-# 创建桌面文件
-mkdir -p $RPM_BUILD_ROOT/usr/share/applications
-cat > $RPM_BUILD_ROOT/usr/share/applications/{app_name}.desktop << 'EOF'
-[Desktop Entry]
-Type=Application
-Name={self.config.get('display_name', app_name)}
-Exec=/usr/local/bin/{app_name}
-Path=/opt/{app_name}
-Icon={app_name}
-Comment={config.get('description', self.config.get('display_name', app_name))}
-Categories={config.get('categories', 'Utility;')}
-Terminal={str(config.get('terminal', False)).lower()}
-EOF
-"""
-
-        # 图标文件
-        icon_path = config.get("icon") or self.config.get("icon")
-        if icon_path and os.path.exists(icon_path):
-            icon_ext = Path(icon_path).suffix
-            spec_content += f"""
-# 复制图标文件
-mkdir -p $RPM_BUILD_ROOT/usr/share/pixmaps
-cp %{{SOURCE1}} $RPM_BUILD_ROOT/usr/share/pixmaps/{app_name}{icon_ext}
-"""
-
-        # 文件列表
-        spec_content += f"""
-%files
-%defattr(-,root,root,-)
-/opt/{app_name}/*
-/usr/local/bin/{app_name}
-"""
-
-        if config.get("create_desktop_file", True):
-            spec_content += f"/usr/share/applications/{app_name}.desktop\n"
-
-        if icon_path and os.path.exists(icon_path):
-            icon_ext = Path(icon_path).suffix
-            spec_content += f"/usr/share/pixmaps/{app_name}{icon_ext}\n"
-
-        # 脚本部分
-        scripts = ["pre", "post", "preun", "postun"]
-        for script in scripts:
-            script_content = config.get(f"{script}_script")
-            if script_content:
-                spec_content += f"""
-%{script}
-{script_content}
-"""
-
-        # 变更日志
-        spec_content += f"""
-%changelog
-* {self._get_current_date()} {config.get('packager', 'Unknown <unknown@example.com>')} - {version}-{release}
-- Initial package
-"""
-
-        # 写入spec文件
-        with open(spec_file, "w", encoding="utf-8") as f:
-            f.write(spec_content)
-
-    def _get_current_date(self) -> str:
-        """
-        获取当前日期（RPM格式）
-        """
-        import datetime
-        import locale
-
-        try:
-            # 设置为英文locale以确保日期格式正确
-            locale.setlocale(locale.LC_TIME, "C")
-        except Exception:
-            pass
-
-        return datetime.datetime.now().strftime("%a %b %d %Y")
+        spec_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     def _build_rpm_package(
         self, rpmbuild_dir: Path, spec_file: Path, output_path: Path
     ) -> bool:
-        """
-        构建RPM包.
-        """
-        # 设置环境变量
+        self.ensure_output_dir(output_path)
         env = os.environ.copy()
         env["HOME"] = str(rpmbuild_dir.parent)
 
-        # 构建命令
         command = [
             "rpmbuild",
             "--define",
@@ -327,61 +267,43 @@ cp %{{SOURCE1}} $RPM_BUILD_ROOT/usr/share/pixmaps/{app_name}{icon_ext}
             "-bb",
             str(spec_file),
         ]
-
-        success = self.runner.run_command(
+        ok = self.runner.run_command(
             command,
-            "Linux RPM打包",
-            "正在构建RPM包...",
+            self.stage_name,
+            "构建 RPM 安装包",
             80,
             shell=False,
             env=env,
         )
-
-        if success:
-            # 查找生成的RPM文件
-            rpms_dir = rpmbuild_dir / "RPMS"
-            rpm_files = list(rpms_dir.rglob("*.rpm"))
-
-            if rpm_files:
-                # 复制到输出位置
-                shutil.copy2(rpm_files[0], output_path)
-                return True
-            else:
-                self.progress.on_error(
-                    Exception("未找到生成的RPM文件"), "Linux RPM打包"
-                )
-                return False
-        else:
+        if not ok:
             return False
 
+        rpm_files = list((rpmbuild_dir / "RPMS").rglob("*.rpm"))
+        if not rpm_files:
+            if self.progress:
+                self.progress.on_error(
+                    RuntimeError("rpmbuild 执行完成但未找到生成的 .rpm 文件"),
+                    self.stage_name,
+                )
+            return False
+
+        shutil.copy2(rpm_files[0], output_path)
+        return True
+
     def validate_config(self, format_type: str) -> List[str]:
-        """
-        验证RPM配置.
-        """
-        errors = []
+        errors: List[str] = []
+        rpm_options = self.get_format_config("rpm")
 
-        config = self.get_format_config("rpm")
+        if not self._resolve_summary(rpm_options):
+            errors.append("RPM 配置缺少摘要字段: summary（或顶层 description / display_name）")
+        if not self._resolve_license(rpm_options):
+            errors.append("RPM 配置缺少许可证字段: license（可在顶层或 rpm 节点指定）")
 
-        # 检查必需字段
-        required_fields = ["summary", "license"]
-        for field in required_fields:
-            if not config.get(field):
-                errors.append(f"RPM配置缺少必需字段: {field}")
-
-        # 检查图标文件
-        icon_path = config.get("icon") or self.config.get("icon")
+        icon_path = self._resolve_icon(rpm_options)
         if icon_path and not os.path.exists(icon_path):
             errors.append(f"图标文件不存在: {icon_path}")
 
-        # 检查rpmbuild工具
-        try:
-            import shutil
-
-            if not shutil.which("rpmbuild"):
-                errors.append(
-                    "rpmbuild工具未安装，请安装: sudo yum install rpm-build 或 sudo dnf install rpm-build, debian系列 sudo apt install rpm"
-                )
-        except Exception:
-            errors.append("无法检查rpmbuild工具")
+        if shutil.which("rpmbuild") is None:
+            errors.append("rpmbuild 未安装，请安装 rpm-build（或 Debian/Ubuntu 下的 rpm）")
 
         return errors

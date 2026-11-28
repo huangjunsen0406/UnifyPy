@@ -8,14 +8,14 @@ UnifyPy 2.0 是一个企业级跨平台Python应用打包工具，支持将Pytho
 
 ### ✨ 核心特性
 
-- **🔄 多平台支持（64位）**: Windows (EXE)、macOS (DMG)、Linux (DEB+RPM)
+- **🔄 多平台支持（64位）**: Windows (`exe` / `msi`)、macOS (`dmg` + 公证)、Linux (`deb` / `rpm` / `appimage`)
 - **⚡ 并行构建**: 支持多格式并行生成，显著提升构建效率
 - **🛡️ 企业级功能**: 自动回滚、会话管理、智能错误处理
-- **🎨 优秀体验**: Rich进度条、分阶段显示、详细日志
-- **🔧 完整配置**: 支持30+PyInstaller参数，JSON配置化
-- **📦 自动化工具**: 第三方工具自动下载和管理
-- **🍎 macOS权限管理**: 自动生成权限文件、代码签名支持
-- **📊 智能路径处理**: 相对路径自动解析为绝对路径
+- **🎨 现代终端体验**: 本机交互终端支持 5 行实时滚动尾窗（阶段完成自动折叠），GitHub Actions 原生支持 `::group::` 自动折叠流
+- **🔧 完整配置**: 支持 30+ PyInstaller 参数与可选 JSON Schema 校验
+- **📦 自动化工具**: 第三方打包工具单次探测缓存与 SHA256 校验下载
+- **🍎 macOS 权限与签名**: 基于标准库 `plistlib` 生成 `entitlements.plist`、注入隐私描述、代码签名与 `notarytool` 公证
+- **🖼️ 跨平台图标转换**: 自动支持 `PNG → ICO`（Windows）与 `PNG → ICNS`（macOS）
 - **🧩 插件化架构**: 基于事件总线与引擎的插件系统，支持外部插件扩展
 
 ## 📦 安装
@@ -26,8 +26,15 @@ UnifyPy 2.0 是一个企业级跨平台Python应用打包工具，支持将Pytho
 
 ### 安装 UnifyPy
 
+> 💡 **注意**：UnifyPy 调用当前 Python 环境中的 `PyInstaller` 分析项目依赖，请将其安装在**待打包目标项目的虚拟环境**中。
+
 ```bash
-pip install unifypy
+# pip 安装（推荐带上 schema 可选依赖以启用配置文件结构校验）
+pip install "unifypy[schema]"
+
+# uv 管理的项目（推荐作为开发依赖加入项目 .venv）
+uv add --dev "unifypy[schema]"
+uv run unifypy . --config build.json
 ```
 
 ### 平台特定工具
@@ -70,7 +77,7 @@ unifypy . --config build.json
 unifypy . --name myapp --app-version 1.0.0 --entry main.py --onefile
 
 # 多格式并行构建
-unifypy . --config build_multiformat.json --parallel --max-workers 4
+unifypy . --config build_comprehensive.json --parallel --max-workers 4
 
 # 详细输出模式
 unifypy . --config build.json --verbose
@@ -91,62 +98,57 @@ unifypy . --config build.json --development --verbose
 unifypy . --config build.json --dry-run
 ```
 
-### 配置文件示例
+### 配置文件示例（顶层公共配置 + 系统子配置按需覆盖）
 
-创建 `build.json` 配置文件：
+创建 `build.json` 配置文件——**通用参数集中在顶层只写一次，三大系统子块（`windows` / `macos` / `linux`）默认自动继承顶层，仅在该系统需要差异化定制时覆盖对应字段**（同时完全兼容旧版 `platforms.<os>` 嵌套写法）：
 
 ```json
 {
   "name": "MyApp",
-  "display_name": "我的应用程序", 
+  "display_name": "我的应用程序",
   "version": "1.0.0",
-  "publisher": "我的公司",
+  "publisher": "我的公司 <dev@example.com>",
+  "description": "我的跨平台 Python 应用程序",
+  "url": "https://example.com/myapp",
   "entry": "main.py",
   "icon": "assets/icon.png",
-  
+  "license": "LICENSE",
+
   "pyinstaller": {
     "onefile": false,
     "windowed": true,
-    "clean": true,
-    "noconfirm": true,
     "add_data": ["assets:assets", "config:config"],
-    "hidden_import": ["requests", "json", "tkinter"]
+    "hidden_import": ["requests"]
   },
-  
-  "platforms": {
-    "windows": {
-      "pyinstaller": {
-        "add_data": ["assets;assets", "config;config"]
-      },
-      "inno_setup": {
-        "create_desktop_icon": true,
-        "create_start_menu_icon": true,
-        "languages": ["english", "chinesesimplified"],
-        "license_file": "LICENSE",
-        "setup_icon": "assets/installer.ico"
-      }
+
+  "windows": {
+    "pyinstaller": {
+      "contents_directory": "."
     },
-    "macos": {
-      "bundle_identifier": "com.mycompany.myapp",
-      "microphone_usage_description": "需要麦克风权限进行语音功能",
-      "camera_usage_description": "需要摄像头权限进行视频功能",
-      "dmg": {
-        "volname": "MyApp 安装器",
-        "window_size": [600, 400],
-        "icon_size": 100
-      }
+    "inno_setup": {
+      "create_desktop_icon": true,
+      "create_start_menu_icon": true,
+      "run_after_install": true,
+      "languages": ["english", "chinesesimplified"]
+    }
+  },
+
+  "macos": {
+    "bundle_identifier": "com.mycompany.myapp",
+    "microphone_usage_description": "需要麦克风权限进行语音功能",
+    "camera_usage_description": "需要摄像头权限进行视频功能",
+    "dmg": {
+      "window_size": [600, 400],
+      "icon_size": 100
+    }
+  },
+
+  "linux": {
+    "deb": {
+      "depends": ["python3 (>= 3.8)", "libgtk-3-0"]
     },
-    "linux": {
-      "deb": {
-        "package": "myapp",
-        "depends": ["python3 (>= 3.8)", "libgtk-3-0"],
-        "description": "我的Python应用程序"
-      },
-      "rpm": {
-        "summary": "我的Python应用程序",
-        "license": "MIT",
-        "url": "https://example.com/myapp"
-      }
+    "rpm": {
+      "license": "MIT"
     }
   },
 
@@ -187,8 +189,9 @@ unifypy <project_dir> [选项]
 | 参数 | 说明 | 示例 |
 |------|------|------|
 | `--onefile` | 生成单文件模式的可执行文件 | `--onefile` |
+| `--onedir`, `--no-onefile` | 生成目录模式（可反向覆盖配置文件中的 `onefile: true`） | `--onedir` |
 | `--windowed` | 窗口模式（不显示控制台） | `--windowed` |
-| `--console` | 控制台模式 | `--console` |
+| `--console` | 控制台模式（可反向覆盖配置文件中的 `windowed: true`） | `--console` |
 
 ### 构建控制选项
 | 参数 | 说明 | 示例 |
@@ -196,7 +199,10 @@ unifypy <project_dir> [选项]
 | `--skip-exe` | 跳过可执行文件构建 | `--skip-exe` |
 | `--skip-installer` | 跳过安装程序构建 | `--skip-installer` |
 | `--clean` | 清理之前的构建文件 | `--clean` |
-| `--format FORMAT` | 指定输出格式 (exe,dmg,deb,rpm,appimage) | `--format dmg` |
+| `--init` | 启动行内交互式配置向导生成 `build.json` | `--init` |
+| `--dry-run` | 仅执行配置校验、环境检查与目录预检，不实际构建 | `--dry-run` |
+| `--format FORMAT` | 指定输出格式 (`exe`,`msi`,`dmg`,`deb`,`rpm`,`appimage`) | `--format dmg` |
+| `--notarize` | macOS 构建完成后执行 `notarytool` 公证并 staple | `--notarize` |
 | `--allow-auto-install` | 自动安装缺失工具（**默认开启**；sudo / 下载 appimagetool；Inno 仍需手动） | `--allow-auto-install` |
 | `--no-allow-auto-install` | 禁用自动安装，仅打印安装指引 | `--no-allow-auto-install` |
 
@@ -445,14 +451,16 @@ unifypy /path/to/project --init
 ## 📋 支持的打包格式
 
 ### Windows
-- **EXE** (Inno Setup) - 标准安装程序
+- **EXE** (Inno Setup) - 标准向导安装程序
+- **MSI** (WiX Toolset) - Windows Installer 安装包（实验性）
 
 ### macOS  
-- **DMG** - 磁盘映像安装包
+- **DMG** - 磁盘映像安装包（内置 `create-dmg`，支持 `--notarize` 公证）
 
 ### Linux
-- **DEB** - Debian/Ubuntu包
-- **RPM** - Red Hat/CentOS包
+- **DEB** - Debian/Ubuntu 安装包
+- **RPM** - RHEL/CentOS/Fedora 安装包
+- **AppImage** - 免安装单文件便携包
 
 ## ⚙️ 配置文件详解
 
@@ -529,10 +537,8 @@ UnifyPy 支持所有底层工具的原生配置项。配置项直接映射到对
 
 | 文件 | 说明 |
 |------|------|
-| `build.json` | 基础配置示例 |
-| `build_multiformat.json` | 多格式打包配置示例 |
-| `build_comprehensive.json` | **完整功能演示**，包含所有可用配置项 |
-| `build_macos_permissions_example.json` | macOS 权限配置详细示例 |
+| `build.json` | 标准起步配置示例 |
+| `build_comprehensive.json` | **全功能参考配置**（合法的纯 JSON，涵盖全部受支持字段） |
 
 **查看完整配置**：
 
@@ -550,7 +556,7 @@ UnifyPy 2.0 支持多格式并行构建，显著提升构建效率：
 
 ```bash
 # 启用并行构建
-unifypy . --config build_multiformat.json --parallel
+unifypy . --config build_comprehensive.json --parallel
 
 # 指定工作线程数
 unifypy . --parallel --max-workers 4
@@ -700,85 +706,88 @@ bus.subscribe(BUILD_EXECUTABLE, self.build, priority=50)
 ### 核心组件交互
 
 ```mermaid
-graph TD
-    A[Engine 引擎] --> B[EventBus 事件总线]
-    A --> C[BuildContext 构建上下文]
+flowchart TD
+    CLI["CLI 入口 & 交互向导 (__main__.py / cli/)"] --> Engine["Engine 生命周期引擎"]
+    Engine --> Bus["EventBus 事件总线 (优先级排序 + Fail-Fast)"]
+    Engine --> Ctx["BuildContext 共享构建上下文"]
 
-    B --> D[ProgressPlugin 进度插件]
-    B --> E[ConfigPlugin 配置插件]
-    B --> F[PyInstallerPlugin PyInstaller插件]
-    B --> G[PackagingPlugin 打包插件]
-    B --> H[RollbackPlugin 回滚插件]
-    B --> I[外部插件...]
+    Bus --> PCfg["ConfigPlugin / EnvironmentPlugin / DryRunPlugin"]
+    Bus --> PExe["PyInstallerPlugin 可执行文件构建"]
+    Bus --> PPkg["PackagingPlugin / ParallelBuilder / MacOSNotarizePlugin"]
+    Bus --> PRb["AutoRollbackPlugin / SummaryPlugin / CleanupPlugin"]
 
-    E --> J[ConfigManager 配置管理]
-    J --> K[路径解析]
+    PCfg --> CfgMgr["ConfigManager (Schema 校验 + 三层合并 + 路径归一化)"]
+    PCfg --> ToolMgr["ToolManager (单次探测记忆化 + SHA256 校验下载)"]
 
-    G --> L[PackagerRegistry 打包器注册表]
-    L --> M[WindowsPackager]
-    L --> N[MacOSPackager]
-    L --> O[LinuxPackager]
+    PExe --> SpecBuilder["PyInstallerConfigBuilder + spec_renderer.py"]
+    PExe --> IconConv["IconConverter (PNG -> ICNS / ICO)"]
+    PExe --> MacPost["MacOSPostProcessor (plistlib + codesign)"]
 
-    H --> P[RollbackManager 回滚管理器]
+    PPkg --> Reg["PackagerRegistry + BasePackager"]
+    Reg --> WinPkg["Windows: InnoSetupPackager (iss_builder) & MSIPackager"]
+    Reg --> MacPkg["macOS: DMGPackager (create-dmg)"]
+    Reg --> LinPkg["Linux: common.py + DEB / RPM / AppImage"]
+
+    PExe --> Runner["SilentRunner 实时行流式执行 (默认 shell=False)"]
+    Reg --> Runner
+    Runner --> Prog["ProgressManager (TTY 5行滚动窗 / GitHub ::group::)"]
 ```
 
 ### 构建流程
 
-1. **初始化阶段 (ON_START)**
-   - 初始化进度管理器
-   - 创建构建上下文
-   - 加载外部插件
+1. **初始化阶段 (`ON_START`)**
+   - 启动自适应 `ProgressManager`（TTY 动态尾窗 / CI `::group::`）
+   - 创建 `BuildContext` 并挂载外部插件
 
-2. **配置加载阶段 (LOAD_CONFIG)**
-   - 解析命令行参数
-   - 加载和合并配置文件
-   - 智能路径解析（相对→绝对）
+2. **配置加载阶段 (`LOAD_CONFIG`)**
+   - JSON Schema 结构校验（安装 `[schema]` 时启用）
+   - 全局 → 平台 → CLI 参数三层配置合并（支持 `--onedir` / `--console` 反向覆盖）
+   - 相对目标项目目录的智能路径归一化
 
-3. **环境检查阶段 (ENVIRONMENT_CHECK)**
-   - 验证项目结构和依赖
-   - 检查工具可用性
-   - 平台兼容性检查
+3. **环境检查阶段 (`ENVIRONMENT_CHECK`)**
+   - `ToolManager` 单次探测并记忆化各平台打包工具路径
+   - 按需执行 SHA256 强校验下载或系统包安装指引（支持 `--dry-run` 预检退出）
 
-4. **准备阶段 (PREPARE)**
-   - 创建构建目录和临时文件
-   - 初始化回滚系统
-   - macOS 权限文件自动生成
+4. **准备阶段 (`PREPARE`)**
+   - 创建临时与输出目录，按 `--clean` 清理历史产物
+   - 初始化 `RollbackManager` 构建快照
 
-5. **可执行文件构建 (BUILD_EXECUTABLE)**
-   - PyInstaller 配置构建
-   - 图标格式自动转换
-   - macOS Info.plist 更新和代码签名
+5. **可执行文件构建 (`BUILD_EXECUTABLE`)**
+   - 自动转换跨平台图标（`PNG → ICNS / ICO`）并由纯函数 `spec_renderer.py` 渲染 `.spec`
+   - `SilentRunner` 双线程实时流式运行 `pyinstaller -y`
+   - macOS 使用 `plistlib` 更新 `Info.plist` / `entitlements.plist` 并完成代码签名
 
-6. **安装包生成 (GENERATE_INSTALLERS)**
-   - 根据平台选择合适的打包器
-   - 支持并行构建多种格式
-   - 自动验证输出文件
+6. **安装包生成 (`GENERATE_INSTALLERS`)**
+   - 由 `PackagerRegistry` 分派对应平台打包器（支持 `ParallelBuilder` 多格式并行构建）
+   - macOS 可选执行 `notarytool` 公证与 `stapler` 装订
 
-7. **成功完成 (ON_SUCCESS)**
-   - 显示构建结果摘要
-   - 输出文件清单
-
-8. **退出清理 (ON_EXIT)**
-   - 清理临时文件
-   - 保存回滚数据
-   - 关闭进度管理器
+7. **成功完成与退出清理 (`ON_SUCCESS` / `ON_EXIT`)**
+   - 输出无边框自适应宽度的构建产物清单（路径不截断，可直接复制）
+   - 清理临时目录、落盘 `.unifypy/` 缓存元数据并关闭进度视图
 
 ## 📁 项目结构
 
 ```
 UnifyPy/
-├── pyproject.toml        # 项目配置和依赖
-├── build.json           # 标准配置示例
-└── unifypy/            # 源代码包
-    ├── __main__.py     # CLI 入口点
-    ├── cli/            # 命令行接口
-    ├── core/           # 核心模块（engine、event_bus、plugin、config...）
-    ├── plugins/        # 内置插件（progress、config、pyinstaller、packaging...）
-    ├── platforms/      # 平台打包器（windows、macos、linux）
-    ├── pyinstaller/    # PyInstaller 集成
-    ├── templates/      # 模板文件
-    ├── tools/          # 内置工具
-    └── utils/          # 工具模块
+├── pyproject.toml              # 包元数据、依赖与 Ruff/Pytest 配置
+├── build.json                  # 极简起步配置示例
+├── build_comprehensive.json    # 全功能配置参考（通过 Schema 校验）
+├── docs/                       # 中英文高级配置参考文档
+├── tests/                      # 单元测试套件 (pytest)
+└── unifypy/                    # 核心源码包
+    ├── __main__.py             # CLI 统一入口
+    ├── cli/                    # 参数解析与 interactive/ 行内交互向导
+    ├── core/                   # Engine、EventBus、BuildContext、ConfigManager、FormatResolver
+    ├── plugins/                # 按优先级订阅生命周期事件的内置阶段插件
+    ├── pyinstaller/            # 参数表、PyInstallerConfigBuilder 与纯函数 spec_renderer.py
+    ├── platforms/              # BasePackager、PackagerRegistry 与各系统打包器
+    │   ├── windows/            # Inno Setup (.exe / iss_builder.py) 与 WiX (.msi)
+    │   ├── macos/              # DMGPackager 与 MacOSPostProcessor
+    │   └── linux/              # 共享底座 common.py + DEB / RPM / AppImage
+    ├── schemas/                # build.schema.json (Draft-07)
+    ├── templates/              # Inno Setup 等打包模板
+    ├── tools/                  # 内置 create-dmg 脚本与工具清单
+    └── utils/                  # paths.py、ProgressManager、SilentRunner、ToolManager、IconConverter 等
 ```
 
 ## 🔍 故障排除
@@ -800,11 +809,11 @@ unifypy . --config build.json --clean --verbose
 unifypy . --config build.json --development --verbose
 
 # 检查生成的权限文件
-cat auto_generated_entitlements.plist
+cat entitlements.plist
 ```
 - 检查配置文件中的权限描述
-- 确保Bundle ID格式正确（com.company.appname）
-- 参考 `build_macos_permissions_example.json`
+- 确保 Bundle ID 格式正确（`com.company.appname`）
+- 权限字段参考 [PERMISSIONS.md](PERMISSIONS.md) 与 `build_comprehensive.json`
 
 **Q: Linux依赖缺失？**
 ```bash

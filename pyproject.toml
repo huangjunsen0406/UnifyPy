@@ -4,27 +4,43 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "unifypy"
-version = "2.0.18"
-description = "UnifyPy 2.0 - Cross-platform Python app packaging tool"
+version = "2.1.0"
+description = "UnifyPy 2.0 - Cross-platform Python application packaging orchestrator"
 readme = "README.md"
 requires-python = ">=3.8"
 license = {file = "LICENSE"}
 authors = [
   {name = "Junsen Huang"}
 ]
-keywords = ["packaging", "pyinstaller", "installer", "windows", "macos", "linux"]
+keywords = ["packaging", "pyinstaller", "installer", "windows", "macos", "linux", "dmg", "deb", "rpm", "appimage"]
 classifiers = [
-  "Programming Language :: Python :: 3",
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
   "License :: OSI Approved :: MIT License",
-  "Operating System :: OS Independent",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.8",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Build Tools",
 ]
 dependencies = [
   "pyinstaller>=6.0",
   "rich>=12.0",
   "requests>=2.28",
-  "packaging>=21.0",
-  "Pillow",
+  "Pillow>=9.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/huangjunsen0406/UnifyPy"
+Repository = "https://github.com/huangjunsen0406/UnifyPy"
+Issues = "https://github.com/huangjunsen0406/UnifyPy/issues"
 
 [project.scripts]
 unifypy = "unifypy.__main__:main"
@@ -33,6 +49,7 @@ unifypy = "unifypy.__main__:main"
 dev = [
   "pytest>=7.0",
   "jsonschema>=4.0",
+  "ruff>=0.4",
 ]
 schema = [
   "jsonschema>=4.0",
@@ -52,3 +69,10 @@ include = [
 testpaths = ["tests"]
 pythonpath = ["."]
 
+[tool.ruff]
+line-length = 100
+target-version = "py38"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501"]

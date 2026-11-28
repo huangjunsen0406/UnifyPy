@@ -1,35 +1,34 @@
-.venv
-**/__pycache__/
-
-.idea/
+# Virtual environments
+.venv/
 venv/
+env/
 
-# 打包相关
-/build
-/dist
+# Python caches & packaging build artifacts
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+/build/
+/dist/
+/installer/
+build/
+dist/
 
-# MACOS
+# Test & linter caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# UnifyPy runtime metadata
+.unifypy/
+.unifypy_rollback/
+
+# OS & Editor files
 .DS_Store
-
-# IDE - VSCode
+.idea/
 .vscode/*
 !.vscode/settings.json
 !.vscode/tasks.json
 !.vscode/launch.json
 !.vscode/extensions.json
-
-src/**/__pycache__
-__pycache__/
-*.pyc
-*.pyo
-*.egg-info/
-.unifypy/
-.unifypy_rollback/
-build/
-dist/
-
-# Trellis: keep specs/tasks in VCS; ignore local workspace only
-.trellis/workspace/
-
-# Claude local overrides (optional)
-.claude/settings.local.json
