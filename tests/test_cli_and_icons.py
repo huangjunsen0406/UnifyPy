@@ -81,3 +81,99 @@ def test_repository_example_configs_are_valid_json_and_match_schema(filename):
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
     errors = list(Draft7Validator(schema).iter_errors(raw_data))
     assert not errors, f"{filename} failed schema validation: {errors}"
+
+
+def test_spec_renderer_normalizes_in_project_paths_to_relative(tmp_path):
+    project_dir = tmp_path / "myapp"
+    assets_dir = project_dir / "assets"
+    hooks_dir = project_dir / "hooks"
+    assets_dir.mkdir(parents=True)
+    hooks_dir.mkdir(parents=True)
+    (project_dir / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    (project_dir / "entitlements.plist").write_text("<plist/>", encoding="utf-8")
+    (assets_dir / "icon.icns").write_bytes(b"icns")
+    (hooks_dir / "rt.py").write_text("", encoding="utf-8")
+
+    external_version = tmp_path / "external_version.txt"
+    external_version.write_text("1.0", encoding="utf-8")
+
+    spec_cfg = {
+        "name": "MyApp",
+        "onefile": False,
+        "windowed": True,
+        "icon": str(assets_dir / "icon.icns"),
+        "osx_entitlements_file": str(project_dir / "entitlements.plist"),
+        "add_data": [f"{assets_dir}:assets"],
+        "runtime_hook": [str(hooks_dir / "rt.py")],
+        "additional_hooks_dir": [str(hooks_dir)],
+        "version_file": str(external_version),
+    }
+
+    spec_text = render_spec_file(
+        spec_cfg,
+        str(project_dir / "main.py"),
+        current_platform="macos",
+        project_dir=project_dir,
+    )
+
+    # In-project paths must be clean POSIX relative paths (no host prefix leaked)
+    assert str(project_dir) not in spec_text
+    assert "['main.py']" in spec_text
+    assert "entitlements_file='entitlements.plist'" in spec_text
+    assert "icon='assets/icon.icns'" in spec_text
+    assert "datas=[('assets', 'assets')]" in spec_text
+    assert "runtime_hooks=['hooks/rt.py']" in spec_text
+    assert "hookspath=['hooks']" in spec_text
+    # Out-of-project paths safely remain absolute
+    assert f"version={str(external_version)!r}" in spec_text
+
+
+def test_clean_flag_forces_spec_regeneration_even_when_hash_matches(tmp_path):
+    from types import SimpleNamespace
+    from unifypy.plugins.pyinstaller_plugin import PyInstallerPlugin
+    from unifypy.pyinstaller.config_builder import PyInstallerConfigBuilder
+
+    (tmp_path / "main.py").write_text("print('hi')\n", encoding="utf-8")
+    spec_file = tmp_path / "App.spec"
+    spec_file.write_text("# STALE SPEC\n", encoding="utf-8")
+
+    class _MatchingCache:
+        def calculate_config_hash(self, cfg, platform):
+            return "same-hash"
+
+        def load_cached_hash(self, platform):
+            return "same-hash"
+
+        def save_config_hash(self, h, platform):
+            self.saved = h
+
+    cm = ConfigManager(
+        config_path=None,
+        args={"project_dir": str(tmp_path), "name": "App", "entry": "main.py"},
+    )
+    builder = PyInstallerConfigBuilder(current_platform="macos", project_dir=tmp_path)
+    plugin = PyInstallerPlugin(context=None)
+
+    # Without --clean, existing spec with matching hash is reused
+    ctx_reuse = SimpleNamespace(
+        config=cm,
+        project_dir=tmp_path,
+        cache_manager=_MatchingCache(),
+        args=SimpleNamespace(clean=False),
+        progress=None,
+    )
+    plugin._ensure_spec_file(ctx_reuse, builder)
+    assert spec_file.read_text(encoding="utf-8") == "# STALE SPEC\n"
+
+    # With --clean, spec must be regenerated fresh
+    ctx_clean = SimpleNamespace(
+        config=cm,
+        project_dir=tmp_path,
+        cache_manager=_MatchingCache(),
+        args=SimpleNamespace(clean=True),
+        progress=None,
+    )
+    plugin._ensure_spec_file(ctx_clean, builder)
+    regenerated = spec_file.read_text(encoding="utf-8")
+    assert regenerated != "# STALE SPEC\n"
+    assert "['main.py']" in regenerated

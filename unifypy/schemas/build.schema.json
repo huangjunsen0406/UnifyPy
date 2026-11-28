@@ -107,6 +107,7 @@
         },
         "pyinstaller": { "$ref": "#/definitions/pyinstallerConfig" },
         "bundle_identifier": { "type": "string" },
+        "codesign_identity": { "type": ["string", "null"] },
         "minimum_system_version": { "type": "string" },
         "category": { "type": "string" },
         "copyright": { "type": "string" },
