@@ -1,12 +1,69 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Inno Setup ISS script generation helpers (template + fallback)."""
+"""Inno Setup (.iss) template rendering."""
 
 import hashlib
 import os
 import re
 from pathlib import Path
 from typing import Any, Dict, Optional
+
+from unifypy.utils.paths import TEMPLATES_DIR
+
+_DEFAULT_ISS_TEMPLATE = TEMPLATES_DIR / "setup.iss.template"
+
+
+def _resolve_app_id(raw_app_id: Optional[str], app_name: str) -> str:
+    if raw_app_id:
+        return raw_app_id.strip("{}")
+    name_hash = hashlib.md5(app_name.encode("utf-8")).hexdigest()[:8].upper()
+    return f"C4D8B3F2-1234-5678-9ABC-{name_hash}12345678"
+
+
+def _build_source_entry(source_path: Path, app_name: str) -> tuple:
+    win_source = str(source_path).replace("/", "\\")
+    if source_path.is_file():
+        entry = f'Source: "{win_source}"; DestDir: "{{app}}"; Flags: ignoreversion'
+        return entry, source_path.name
+
+    entry = (
+        f'Source: "{win_source}\\*"; DestDir: "{{app}}"; '
+        "Flags: ignoreversion recursesubdirs createallsubdirs"
+    )
+    return entry, f"{app_name}.exe"
+
+
+def _apply_conditional_blocks(template_text: str, conditions: Dict[str, bool]) -> str:
+    rendered = template_text
+    for open_tag, include_block in conditions.items():
+        close_tag = open_tag.replace("#", "/")
+        start_idx = rendered.find(open_tag)
+        while start_idx != -1:
+            end_idx = rendered.find(close_tag, start_idx)
+            if end_idx == -1:
+                break
+            inner = rendered[start_idx + len(open_tag) : end_idx]
+            replacement = inner if include_block else ""
+            rendered = rendered[:start_idx] + replacement + rendered[end_idx + len(close_tag) :]
+            start_idx = rendered.find(open_tag, start_idx + len(replacement))
+    return rendered
+
+
+def _resolve_inherited_file(
+    explicit_key: str,
+    format_config: Dict[str, Any],
+    fallback_value: Optional[str],
+    *,
+    required_suffix: Optional[str] = None,
+) -> str:
+    """Return *format_config[explicit_key]* when explicitly provided, else *fallback_value* if it is a file."""
+    if explicit_key in format_config and format_config[explicit_key] is not None:
+        return str(format_config[explicit_key])
+    if not fallback_value or not isinstance(fallback_value, str):
+        return ""
+    if required_suffix and not fallback_value.lower().endswith(required_suffix):
+        return ""
+    return fallback_value if os.path.isfile(fallback_value) else ""
 
 
 def process_iss_template(
@@ -17,48 +74,52 @@ def process_iss_template(
     output_path: Path,
     chinese_isl_path: Optional[str] = None,
 ) -> str:
-    """Process an ISS template file with placeholders and condition blocks.
+    """Render an Inno Setup ``.iss`` script from *template_path*."""
+    app_name = format_config.get("app_name") or app_config.get("name", "MyApp")
+    app_version = format_config.get("app_version") or app_config.get("version", "1.0.0")
+    publisher = (
+        format_config.get("app_publisher")
+        or format_config.get("publisher")
+        or app_config.get("publisher", "Unknown Publisher")
+    )
+    display_name = (
+        format_config.get("display_name")
+        or app_config.get("display_name")
+        or app_name
+    )
+    app_url = (
+        str(format_config["app_url"])
+        if "app_url" in format_config and format_config["app_url"] is not None
+        else str(app_config.get("url") or app_config.get("homepage") or "")
+    )
+    app_id = _resolve_app_id(format_config.get("app_id"), app_name)
 
-    Args:
-        template_path: Path to setup.iss.template
-        app_config: Top-level app config (name, version, publisher, display_name)
-        format_config: inno_setup section config
-        source_path: PyInstaller output path
-        output_path: Desired installer output path
-        chinese_isl_path: Path for ChineseSimplified.isl if Chinese support enabled
+    source_files, exe_name = _build_source_entry(source_path, app_name)
+    languages = format_config.get("languages") or []
+    license_file = _resolve_inherited_file(
+        "license_file", format_config, app_config.get("license")
+    )
+    setup_icon = _resolve_inherited_file(
+        "setup_icon", format_config, app_config.get("icon"), required_suffix=".ico"
+    )
 
-    Returns:
-        str: Rendered ISS script content
-    """
-    app_name = app_config.get("name", "MyApp")
-    app_version = app_config.get("version", "1.0.0")
-    publisher = app_config.get("publisher", "Unknown Publisher")
-    app_url = format_config.get("app_url", "")
-    display_name = app_config.get("display_name", app_name)
+    conditions = {
+        "{{#APP_URL}}": bool(app_url),
+        "{{#LICENSE_FILE}}": bool(license_file and os.path.exists(license_file)),
+        "{{#SETUP_ICON}}": bool(setup_icon and os.path.exists(setup_icon)),
+        "{{#CREATE_DESKTOP_ICON}}": bool(format_config.get("create_desktop_icon", True)),
+        "{{#CREATE_START_MENU_ICON}}": bool(
+            format_config.get("create_start_menu_icon", False)
+        ),
+        "{{#RUN_AFTER_INSTALL}}": bool(format_config.get("run_after_install", False)),
+        "{{#CHINESE_SUPPORT}}": any(
+            lang in ("chinesesimplified", "chinese") for lang in languages
+        ),
+    }
 
-    app_id = format_config.get("app_id", None)
-    if not app_id:
-        name_hash = hashlib.md5(app_name.encode()).hexdigest()[:8].upper()
-        app_id = f"C4D8B3F2-1234-5678-9ABC-{name_hash}12345678"
-    elif app_id.startswith("{") and app_id.endswith("}"):
-        app_id = app_id.strip("{}")
-
-    source_path_str = str(source_path).replace("/", "\\")
-
-    if source_path.is_file():
-        source_files = (
-            f'Source: "{source_path_str}"; DestDir: "{{app}}"; Flags: ignoreversion'
-        )
-        exe_name = source_path.name
-    else:
-        source_files = (
-            f'Source: "{source_path_str}\\*"; DestDir: "{{app}}"; '
-            f"Flags: ignoreversion recursesubdirs createallsubdirs"
-        )
-        exe_name = f"{app_name}.exe"
-
-    with open(template_path, "r", encoding="utf-8") as f:
-        template_content = f.read()
+    rendered = _apply_conditional_blocks(
+        template_path.read_text(encoding="utf-8"), conditions
+    )
 
     replacements = {
         "{{APP_ID}}": app_id,
@@ -71,70 +132,27 @@ def process_iss_template(
         "{{OUTPUT_FILENAME}}": output_path.stem,
         "{{SOURCE_FILES}}": source_files,
         "{{EXE_NAME}}": exe_name,
-    }
-
-    conditions = {
-        "{{#APP_URL}}": bool(app_url),
-        "{{#LICENSE_FILE}}": bool(format_config.get("license_file"))
-        and os.path.exists(format_config.get("license_file", "")),
-        "{{#SETUP_ICON}}": bool(format_config.get("setup_icon"))
-        and os.path.exists(format_config.get("setup_icon", "")),
-        "{{#CREATE_DESKTOP_ICON}}": format_config.get("create_desktop_icon", True),
-        "{{#CREATE_START_MENU_ICON}}": format_config.get(
-            "create_start_menu_icon", False
+        "{{LICENSE_FILE}}": (
+            str(Path(license_file).resolve()).replace("/", "\\")
+            if conditions["{{#LICENSE_FILE}}"]
+            else ""
         ),
-        "{{#RUN_AFTER_INSTALL}}": format_config.get("run_after_install", False),
-        "{{#CHINESE_SUPPORT}}": "chinesesimplified"
-        in format_config.get("languages", [])
-        or "chinese" in format_config.get("languages", []),
+        "{{SETUP_ICON}}": (
+            str(Path(setup_icon).resolve()).replace("/", "\\")
+            if conditions["{{#SETUP_ICON}}"]
+            else ""
+        ),
+        "{{CHINESE_ISL_PATH}}": (
+            chinese_isl_path or r"compiler:Languages\ChineseSimplified.isl"
+        ),
     }
-
-    result = template_content
-    for condition, should_include in conditions.items():
-        start_tag = condition
-        end_tag = condition.replace("#", "/")
-
-        start_idx = result.find(start_tag)
-        while start_idx != -1:
-            end_idx = result.find(end_tag, start_idx)
-            if end_idx == -1:
-                break
-
-            if should_include:
-                content = result[start_idx + len(start_tag) : end_idx]
-                result = result[:start_idx] + content + result[end_idx + len(end_tag) :]
-                start_idx = result.find(start_tag, start_idx + len(content))
-            else:
-                result = result[:start_idx] + result[end_idx + len(end_tag) :]
-                start_idx = result.find(start_tag, start_idx)
-
-    if conditions["{{#LICENSE_FILE}}"]:
-        result = result.replace(
-            "{{LICENSE_FILE}}",
-            str(Path(format_config.get("license_file")).resolve()).replace("/", "\\"),
-        )
-
-    if conditions["{{#SETUP_ICON}}"]:
-        result = result.replace(
-            "{{SETUP_ICON}}",
-            str(Path(format_config.get("setup_icon")).resolve()).replace("/", "\\"),
-        )
-
-    if conditions["{{#CHINESE_SUPPORT}}"]:
-        isl = chinese_isl_path or "compiler:Languages\\ChineseSimplified.isl"
-        result = result.replace("{{CHINESE_ISL_PATH}}", isl)
-
-    result = result.replace("{{LICENSE_FILE}}", "")
-    result = result.replace("{{SETUP_ICON}}", "")
-    result = result.replace("{{CHINESE_ISL_PATH}}", "")
 
     for placeholder, value in replacements.items():
-        result = result.replace(placeholder, value)
+        rendered = rendered.replace(placeholder, value)
 
-    result = re.sub(r"\{\{[#/][^}]+\}\}", "", result)
-    result = re.sub(r"\n\s*\n\s*\n", "\n\n", result)
-
-    return result.strip()
+    rendered = re.sub(r"\{\{[#/][^}]+\}\}", "", rendered)
+    rendered = re.sub(r"\n\s*\n\s*\n", "\n\n", rendered)
+    return rendered.strip()
 
 
 def generate_iss_script(
@@ -144,145 +162,17 @@ def generate_iss_script(
     output_path: Path,
     project_chinese_file: Optional[str] = None,
 ) -> str:
-    """Built-in ISS script generation (fallback when no template is found).
-
-    Args:
-        app_config: Top-level app config
-        format_config: inno_setup section config
-        source_path: PyInstaller output path
-        output_path: Desired installer output path
-        project_chinese_file: Optional path to project ChineseSimplified.isl
-
-    Returns:
-        str: ISS script content
-    """
-    app_name = app_config.get("name", "MyApp")
-    app_version = app_config.get("version", "1.0.0")
-    publisher = app_config.get("publisher", "Unknown Publisher")
-    app_url = format_config.get("app_url", "")
-    display_name = app_config.get("display_name", app_name)
-
-    source_path_str = str(source_path).replace("/", "\\")
-
-    if source_path.is_file():
-        source_files = (
-            f'Source: "{source_path_str}"; DestDir: "{{app}}"; Flags: ignoreversion'
-        )
-        exe_name = source_path.name
-    else:
-        source_files = (
-            f'Source: "{source_path_str}\\*"; DestDir: "{{app}}"; '
-            f"Flags: ignoreversion recursesubdirs createallsubdirs"
-        )
-        exe_name = f"{app_name}.exe"
-
-    app_id = format_config.get("app_id", None)
-    if not app_id:
-        name_hash = hashlib.md5(app_name.encode()).hexdigest()[:8].upper()
-        app_id = f"{{C4D8B3F2-1234-5678-9ABC-{name_hash}12345678}}"
-    elif not (app_id.startswith("{") and app_id.endswith("}")):
-        app_id = f"{{{app_id}}}"
-
-    output_dir = str(output_path.parent).replace("/", "\\")
-
-    setup_section = f"""[Setup]
-AppId={app_id}
-AppName={app_name}
-AppVersion={app_version}
-AppVerName={display_name} {app_version}
-AppPublisher={publisher}
-DefaultDirName={{autopf}}\\{app_name}
-DefaultGroupName={app_name}
-AllowNoIcons=yes
-OutputDir={output_dir}
-OutputBaseFilename={output_path.stem}
-Compression=lzma
-SolidCompression=yes
-WizardStyle=modern"""
-
-    if app_url:
-        setup_section += f"\nAppPublisherURL={app_url}"
-        setup_section += f"\nAppSupportURL={app_url}"
-        setup_section += f"\nAppUpdatesURL={app_url}"
-
-    license_file = format_config.get("license_file", "")
-    if license_file and os.path.exists(license_file):
-        license_path = str(Path(license_file)).replace("/", "\\")
-        setup_section += f"\nLicenseFile={license_path}"
-
-    setup_icon = format_config.get("setup_icon", "")
-    if setup_icon and os.path.exists(setup_icon):
-        setup_icon_path = str(Path(setup_icon)).replace("/", "\\")
-        setup_section += f"\nSetupIconFile={setup_icon_path}"
-
-    languages_section = "[Languages]"
-    languages = format_config.get("languages", ["english"])
-    if "english" in languages:
-        languages_section += (
-            '\nName: "english"; MessagesFile: "compiler:Default.isl"'
-        )
-    if "chinesesimplified" in languages or "chinese" in languages:
-        if project_chinese_file:
-            chinese_file_path = os.path.abspath(project_chinese_file).replace(
-                "\\", "\\\\"
-            )
-            languages_section += (
-                f'\nName: "chinesesimplified"; MessagesFile: "{chinese_file_path}"'
-            )
-        else:
-            languages_section += (
-                '\nName: "chinesesimplified"; '
-                'MessagesFile: "compiler:Languages\\ChineseSimplified.isl"'
-            )
-
-    tasks_section = "[Tasks]"
-    if format_config.get("create_desktop_icon", True):
-        tasks_section += (
-            '\nName: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; '
-            'GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked'
-        )
-
-    files_section = f"[Files]\n{source_files}"
-
-    icons_section = "[Icons]"
-    icons_section += (
-        f'\nName: "{{group}}\\{display_name}"; Filename: "{{app}}\\{exe_name}"'
+    """Render an Inno Setup script using the bundled ``setup.iss.template``."""
+    isl_path = (
+        str(Path(project_chinese_file).resolve()).replace("/", "\\")
+        if project_chinese_file
+        else r"compiler:Languages\ChineseSimplified.isl"
     )
-
-    if format_config.get("create_desktop_icon", True):
-        icons_section += (
-            f'\nName: "{{autodesktop}}\\{display_name}"; '
-            f'Filename: "{{app}}\\{exe_name}"; Tasks: desktopicon'
-        )
-
-    icons_section += (
-        f'\nName: "{{group}}\\{{cm:UninstallProgram,{display_name}}}"; '
-        f'Filename: "{{uninstallexe}}"'
+    return process_iss_template(
+        template_path=_DEFAULT_ISS_TEMPLATE,
+        app_config=app_config,
+        format_config=format_config,
+        source_path=source_path,
+        output_path=output_path,
+        chinese_isl_path=isl_path,
     )
-
-    run_section = "[Run]"
-    if format_config.get("run_after_install", False):
-        run_section += (
-            f'\nFilename: "{{app}}\\{exe_name}"; '
-            f'Description: "{{cm:LaunchProgram,{display_name}}}"; '
-            f"Flags: nowait postinstall skipifsilent"
-        )
-
-    iss_script = f"""; Script generated by UnifyPy 2.0
-; Inno Setup Script
-; Encoding: UTF-8
-
-{setup_section}
-
-{languages_section}
-
-{tasks_section}
-
-{files_section}
-
-{icons_section}
-
-{run_section}
-"""
-
-    return iss_script

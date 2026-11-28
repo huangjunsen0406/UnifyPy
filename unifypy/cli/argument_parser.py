@@ -113,22 +113,35 @@ class ArgumentParser:
 
     @staticmethod
     def _add_pyinstaller_arguments(parser: argparse.ArgumentParser):
-        """添加 PyInstaller 选项"""
-        parser.add_argument(
+        """添加 PyInstaller 选项（支持正向与反向覆盖配置文件）"""
+        mode_group = parser.add_mutually_exclusive_group()
+        mode_group.add_argument(
             "--onefile",
+            dest="onefile",
             help="生成单文件模式的可执行文件",
             action="store_true",
             default=None,
         )
-        parser.add_argument(
+        mode_group.add_argument(
+            "--onedir",
+            "--no-onefile",
+            dest="onefile",
+            help="生成目录模式的可执行文件（覆盖配置中的 onefile: true）",
+            action="store_false",
+        )
+
+        console_group = parser.add_mutually_exclusive_group()
+        console_group.add_argument(
             "--windowed",
-            help="窗口模式（不显示控制台）",
+            dest="windowed",
+            help="窗口模式（隐藏控制台窗口）",
             action="store_true",
             default=None,
         )
-        parser.add_argument(
+        console_group.add_argument(
             "--console",
-            help="控制台模式",
+            dest="console",
+            help="控制台模式（覆盖配置中的 windowed: true）",
             action="store_true",
             default=None,
         )

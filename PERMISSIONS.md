@@ -323,7 +323,7 @@ UnifyPy 会将权限描述自动映射到相应的 Entitlements：
 启用开发模式以测试未签名应用：
 
 ```bash
-python main.py . --config build.json --development
+unifypy . --config build.json --development
 ```
 
 开发模式会自动添加：

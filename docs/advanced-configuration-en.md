@@ -118,25 +118,31 @@ UnifyPy's `windows.inno_setup` configuration will be converted to Inno Setup scr
 | `require_admin` | boolean | Requires administrator privileges | `[Setup] PrivilegesRequired` |
 | `wizard_style` | string | Wizard style | `[Setup] WizardStyle` |
 | `uninstall_display_name` | string | Uninstaller display name | `[Setup] UninstallDisplayName` |
+| `create_desktop_icon` | boolean | Create desktop shortcut | `[Tasks]` / `[Icons]` |
+| `create_start_menu_icon` | boolean | Create Start Menu shortcut | `[Icons]` |
+| `run_after_install` | boolean | Prompt to launch app after installation | `[Run]` |
 
 #### Example Configuration
 
 ```json
 {
-  "windows": {
-    "inno_setup": {
-      "app_id": "{A1B2C3D4-E5F6-7890-ABCD-123456789012}",
-      "app_url": "https://example.com",
-      "app_support_url": "https://example.com/support",
-      "license_file": "LICENSE.txt",
-      "setup_icon": "assets/installer.ico",
-      "compression": "lzma2",
-      "solid_compression": true,
-      "require_admin": false,
-      "wizard_style": "modern",
-      "languages": ["english", "chinesesimplified"],
-      "create_desktop_icon": true,
-      "create_start_menu_icon": true
+  "platforms": {
+    "windows": {
+      "inno_setup": {
+        "app_id": "{A1B2C3D4-E5F6-7890-ABCD-123456789012}",
+        "app_url": "https://example.com",
+        "app_support_url": "https://example.com/support",
+        "license_file": "LICENSE.txt",
+        "setup_icon": "assets/installer.ico",
+        "compression": "lzma2",
+        "solid_compression": true,
+        "require_admin": false,
+        "wizard_style": "modern",
+        "languages": ["english", "chinesesimplified"],
+        "create_desktop_icon": true,
+        "create_start_menu_icon": true,
+        "run_after_install": true
+      }
     }
   }
 }
@@ -188,10 +194,12 @@ All configuration items ending with `_usage_description` will be added to Info.p
 
 ```json
 {
-  "macos": {
-    "microphone_usage_description": "Microphone access required for recording",
-    "camera_usage_description": "Camera access required for photography",
-    "location_usage_description": "Location access required to provide services"
+  "platforms": {
+    "macos": {
+      "microphone_usage_description": "Microphone access required for recording",
+      "camera_usage_description": "Camera access required for photography",
+      "location_usage_description": "Location access required to provide services"
+    }
   }
 }
 ```
@@ -235,10 +243,14 @@ UnifyPy's `platforms.linux.deb` configuration will generate the DEBIAN/control f
 | `depends` | array | Dependency package list | `Depends` |
 | `recommends` | array | Recommended package list | `Recommends` |
 | `suggests` | array | Suggested package list | `Suggests` |
+| `conflicts` | array | Conflicting package list | `Conflicts` |
 | `section` | string | Software category | `Section` |
 | `priority` | string | Priority | `Priority` |
-| `description` | string | Brief description | `Description` |
-| `long_description` | string | Detailed description | `Description` (multi-line) |
+| `description` | string | Package description | `Description` |
+| `homepage` | string | Project homepage | `Homepage` |
+| `create_desktop_file` | boolean | Whether to generate `.desktop` entry | Desktop entry file |
+| `categories` | string / array | Desktop categories (e.g. `"Utility;"`) | `.desktop Categories` |
+| `preinst_script` | string | Pre-installation script | `preinst` file |
 | `postinst_script` | string | Post-installation script | `postinst` file |
 | `prerm_script` | string | Pre-uninstallation script | `prerm` file |
 | `postrm_script` | string | Post-uninstallation script | `postrm` file |
@@ -247,20 +259,22 @@ UnifyPy's `platforms.linux.deb` configuration will generate the DEBIAN/control f
 
 ```json
 {
-  "linux": {
-    "deb": {
-      "package": "myapp",
-      "maintainer": "Developer <dev@example.com>",
-      "depends": [
-        "python3 (>= 3.8)",
-        "python3-pip",
-        "libgtk-3-0"
-      ],
-      "recommends": ["git", "curl"],
-      "section": "utils",
-      "priority": "optional",
-      "description": "My application",
-      "postinst_script": "#!/bin/bash\necho 'Installation completed'\nldconfig"
+  "platforms": {
+    "linux": {
+      "deb": {
+        "package": "myapp",
+        "maintainer": "Developer <dev@example.com>",
+        "depends": [
+          "python3 (>= 3.8)",
+          "python3-pip",
+          "libgtk-3-0"
+        ],
+        "recommends": ["git", "curl"],
+        "section": "utils",
+        "priority": "optional",
+        "description": "My application",
+        "postinst_script": "echo 'Installation completed'\nldconfig"
+      }
     }
   }
 }
@@ -275,13 +289,15 @@ UnifyPy's `platforms.linux.rpm` configuration will generate the RPM spec file.
 | Configuration | Type | Description | spec File Field |
 |--------------|------|-------------|----------------|
 | `name` | string | Package name (required) | `Name` |
-| `summary` | string | Brief summary | `Summary` |
-| `license` | string | License | `License` |
+| `release` | string | Release number (default `"1"`) | `Release` |
+| `summary` | string | Brief summary (required) | `Summary` |
+| `license` | string | License (required) | `License` |
 | `url` | string | Project homepage | `URL` |
+| `packager` | string | Packager identifier | `%changelog` |
 | `requires` | array | Dependency package list | `Requires` |
 | `build_requires` | array | Build dependencies | `BuildRequires` |
-| `group` | string | Software group | `Group` |
 | `description` | string | Detailed description | `%description` |
+| `pre_script` | string | Pre-installation script | `%pre` |
 | `post_script` | string | Post-installation script | `%post` |
 | `preun_script` | string | Pre-uninstallation script | `%preun` |
 | `postun_script` | string | Post-uninstallation script | `%postun` |
@@ -290,16 +306,17 @@ UnifyPy's `platforms.linux.rpm` configuration will generate the RPM spec file.
 
 ```json
 {
-  "linux": {
-    "rpm": {
-      "name": "myapp",
-      "summary": "My application",
-      "license": "MIT",
-      "url": "https://example.com",
-      "requires": ["python3 >= 3.8", "python3-pip"],
-      "group": "Applications/Utilities",
-      "description": "Detailed application description",
-      "post_script": "echo 'Installation completed'\nldconfig"
+  "platforms": {
+    "linux": {
+      "rpm": {
+        "name": "myapp",
+        "summary": "My application",
+        "license": "MIT",
+        "url": "https://example.com",
+        "requires": ["python3 >= 3.10"],
+        "description": "Detailed application description",
+        "post_script": "echo 'Installation completed'\nldconfig"
+      }
     }
   }
 }
@@ -313,11 +330,13 @@ UnifyPy's `platforms.linux.appimage` configuration is used to generate AppImage 
 
 | Configuration | Type | Description |
 |--------------|------|-------------|
-| `desktop_entry` | boolean | Whether to generate .desktop file |
-| `categories` | array | Desktop categories |
-| `mime_types` | array | Supported MIME types |
-| `compression` | string | Compression algorithm (gzip/xz) |
-| `update_information` | string | Auto-update information |
+| `name` | string | Desktop/icon identifier name inside AppDir |
+| `comment` | string | `.desktop` application summary |
+| `categories` | string / array | Desktop categories (e.g. `"Utility;"` or `["Utility"]`) |
+| `terminal` | boolean | Whether to run inside a terminal |
+| `generic_name` | string | Generic application type name |
+| `keywords` | string / array | Desktop search keywords |
+| `icon` | string | Override global application icon path |
 
 ### Official Documentation
 
@@ -332,14 +351,12 @@ UnifyPy's `platforms.linux.appimage` configuration is used to generate AppImage 
 
 ## 📝 Configuration Example Files
 
-The project provides multiple complete configuration examples for reference:
+The project provides strictly validated configuration examples for reference:
 
 | File | Description |
 |------|-------------|
-| `build.json` | Basic configuration example |
-| `build_multiformat.json` | Multi-format packaging configuration example |
-| `build_comprehensive.json` | **Complete Feature Demonstration**, including all available configuration items |
-| `build_macos_permissions_example.json` | Detailed macOS permissions configuration example |
+| `build.json` | Minimal quick-start configuration |
+| `build_comprehensive.json` | **Complete Feature Reference**, covering multi-platform formats, macOS permissions, and notarization |
 
 **View Complete Configuration**:
 

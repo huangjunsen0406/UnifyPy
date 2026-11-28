@@ -1,93 +1,83 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""
-构建引擎：协调事件顺序，驱动插件化生命周期。
-"""
+"""Lifecycle build engine driving plugins via EventBus."""
 
+from .context import BuildContext
 from .event_bus import EventBus
 from .events import (
-    ON_START,
+    BUILD_EXECUTABLE,
+    ENVIRONMENT_CHECK,
+    GENERATE_INSTALLERS,
     HANDLE_ROLLBACK_COMMANDS,
+    LOAD_CONFIG,
+    ON_ERROR,
+    ON_EXIT,
+    ON_START,
+    ON_SUCCESS,
+    PREPARE,
+)
+
+_PIPELINE_EVENTS = (
     LOAD_CONFIG,
     ENVIRONMENT_CHECK,
     PREPARE,
     BUILD_EXECUTABLE,
     GENERATE_INSTALLERS,
-    ON_SUCCESS,
-    ON_EXIT,
-    ON_ERROR,
 )
 
 
 class Engine:
-    def __init__(self, context, plugin_manager):
+    """Coordinate ordered lifecycle events, rollback hooks, and process exit code."""
+
+    def __init__(self, context: BuildContext, plugin_manager):
         self.context = context
         self.plugin_manager = plugin_manager
         self.bus = EventBus()
 
-    def setup(self):
+    def setup(self) -> None:
         plugins = self.plugin_manager.load_builtin_plugins()
         self.plugin_manager.register_plugins(self.bus, plugins)
+
+    def _emit_checked(self, event: str) -> None:
+        self.bus.emit(event, self.context)
+        if self.context.errors:
+            raise self.context.errors[-1][1]
+
+    def _safe_emit(self, event: str) -> None:
+        try:
+            self.bus.emit(event, self.context)
+        except Exception:
+            pass
 
     def run(self) -> int:
         ctx = self.context
         try:
-            # 生命周期事件顺序
-            self.bus.emit(ON_START, ctx)
-            if ctx.errors:
-                raise ctx.errors[-1][1]
+            self._emit_checked(ON_START)
 
-            # 回滚命令处理（列出/执行后退出）
             self.bus.emit(HANDLE_ROLLBACK_COMMANDS, ctx)
             if ctx.should_exit:
-                self.bus.emit(ON_EXIT, ctx)
+                self._safe_emit(ON_EXIT)
                 return ctx.exit_code
 
-            self.bus.emit(LOAD_CONFIG, ctx)
-            if ctx.errors:
-                raise ctx.errors[-1][1]
-            self.bus.emit(ENVIRONMENT_CHECK, ctx)
-            if ctx.errors:
-                raise ctx.errors[-1][1]
-            self.bus.emit(PREPARE, ctx)
-            if ctx.errors:
-                raise ctx.errors[-1][1]
+            for event in _PIPELINE_EVENTS:
+                self._emit_checked(event)
 
-            # 可执行文件构建
-            self.bus.emit(BUILD_EXECUTABLE, ctx)
-            if ctx.errors:
-                raise ctx.errors[-1][1]
-
-            # 安装包生成
-            self.bus.emit(GENERATE_INSTALLERS, ctx)
-            if ctx.errors:
-                raise ctx.errors[-1][1]
-
-            # 成功收尾
             self.bus.emit(ON_SUCCESS, ctx)
-            self.bus.emit(ON_EXIT, ctx)
+            self._safe_emit(ON_EXIT)
             return 0
 
         except KeyboardInterrupt:
-            # 友好处理用户中断
-            try:
-                if getattr(ctx, "progress", None):
-                    ctx.progress.on_error(Exception("用户中断"), "构建过程")
-            finally:
-                try:
-                    # 触发错误处理钩子以便自动回滚与清理
-                    try:
-                        self.bus.emit(ON_ERROR, ctx)
-                    except Exception:
-                        pass
-                    self.bus.emit(ON_EXIT, ctx)
-                finally:
-                    return 1
-        except Exception as e:
-            # 收敛异常通知
-            ctx.errors.append(("engine", e))
-            try:
-                self.bus.emit(ON_ERROR, ctx)
-                self.bus.emit(ON_EXIT, ctx)
-            finally:
-                return 1
+            interrupt_err = RuntimeError("用户中断构建")
+            ctx.errors.append(("interrupt", interrupt_err))
+            if ctx.progress:
+                ctx.progress.on_error(interrupt_err, "构建中断")
+            self._safe_emit(ON_ERROR)
+            self._safe_emit(ON_EXIT)
+            return 1
+
+        except Exception as exc:
+            if not ctx.errors or ctx.errors[-1][1] is not exc:
+                ctx.errors.append(("engine", exc))
+            self._safe_emit(ON_ERROR)
+            self._safe_emit(ON_EXIT)
+            return 1

@@ -1,51 +1,18 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "$id": "https://unifypy.dev/schemas/build.schema.json",
+  "$id": "https://github.com/huangjunsen0406/UnifyPy/blob/main/unifypy/schemas/build.schema.json",
   "title": "UnifyPy build configuration",
   "description": "JSON Schema for UnifyPy build.json (draft-07)",
   "type": "object",
   "additionalProperties": true,
-  "properties": {
-    "name": {
-      "type": "string",
-      "minLength": 1,
-      "description": "Application package name"
+  "definitions": {
+    "stringOrArray": {
+      "oneOf": [
+        { "type": "array", "items": { "type": "string" } },
+        { "type": "string" }
+      ]
     },
-    "display_name": {
-      "type": "string",
-      "description": "Human-readable display name"
-    },
-    "version": {
-      "type": "string",
-      "description": "Application version string"
-    },
-    "entry": {
-      "type": "string",
-      "minLength": 1,
-      "description": "Python entry script path"
-    },
-    "publisher": {
-      "type": "string"
-    },
-    "icon": {
-      "type": "string"
-    },
-    "license": {
-      "type": "string"
-    },
-    "readme": {
-      "type": "string"
-    },
-    "onefile": {
-      "type": "boolean"
-    },
-    "windowed": {
-      "type": "boolean"
-    },
-    "console": {
-      "type": "boolean"
-    },
-    "pyinstaller": {
+    "pyinstallerConfig": {
       "type": "object",
       "additionalProperties": true,
       "properties": {
@@ -58,111 +25,262 @@
         "distpath": { "type": "string" },
         "workpath": { "type": "string" },
         "specpath": { "type": "string" },
-        "add_data": {
-          "oneOf": [
-            { "type": "array", "items": { "type": "string" } },
-            { "type": "string" }
-          ]
-        },
-        "add_binary": {
-          "oneOf": [
-            { "type": "array", "items": { "type": "string" } },
-            { "type": "string" }
-          ]
-        },
-        "hidden_import": {
-          "oneOf": [
-            { "type": "array", "items": { "type": "string" } },
-            { "type": "string" }
-          ]
-        },
-        "exclude_module": {
-          "oneOf": [
-            { "type": "array", "items": { "type": "string" } },
-            { "type": "string" }
-          ]
+        "contents_directory": { "type": ["string", "null"] },
+        "add_data": { "$ref": "#/definitions/stringOrArray" },
+        "add_binary": { "$ref": "#/definitions/stringOrArray" },
+        "hidden_import": { "$ref": "#/definitions/stringOrArray" },
+        "exclude_module": { "$ref": "#/definitions/stringOrArray" },
+        "additional_hooks_dir": { "$ref": "#/definitions/stringOrArray" },
+        "runtime_hook": { "$ref": "#/definitions/stringOrArray" },
+        "upx_exclude": {
+          "type": "array",
+          "items": { "type": "string" }
         },
         "clean": { "type": "boolean" },
         "noconfirm": { "type": "boolean" },
         "debug": { "type": "boolean" },
         "strip": { "type": "boolean" },
         "noupx": { "type": "boolean" },
+        "noarchive": { "type": "boolean" },
+        "uac_admin": { "type": "boolean" },
+        "uac_uiaccess": { "type": "boolean" },
         "optimize": { "type": ["integer", "string"] },
+        "version_file": { "type": "string" },
+        "manifest": { "type": "string" },
+        "splash": { "type": "string" },
         "osx_bundle_identifier": { "type": "string" },
-        "codesign_identity": { "type": "string" },
-        "osx_entitlements_file": { "type": "string" },
+        "codesign_identity": { "type": ["string", "null"] },
+        "osx_entitlements_file": { "type": ["string", "null"] },
         "target_architecture": { "type": "string" }
       }
     },
+    "windowsConfig": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "formats": {
+          "type": "array",
+          "items": { "type": "string", "enum": ["exe", "msi"] }
+        },
+        "pyinstaller": { "$ref": "#/definitions/pyinstallerConfig" },
+        "inno_setup": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "app_id": { "type": "string" },
+            "app_name": { "type": "string" },
+            "display_name": { "type": "string" },
+            "app_version": { "type": "string" },
+            "app_publisher": { "type": "string" },
+            "app_url": { "type": "string" },
+            "languages": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "license_file": { "type": "string" },
+            "setup_icon": { "type": "string" },
+            "create_desktop_icon": { "type": "boolean" },
+            "create_start_menu_icon": { "type": "boolean" },
+            "run_after_install": { "type": "boolean" }
+          }
+        },
+        "msi": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "product_name": { "type": "string" },
+            "version": { "type": "string" },
+            "manufacturer": { "type": "string" },
+            "upgrade_code": { "type": "string" },
+            "component_guid": { "type": "string" }
+          }
+        }
+      }
+    },
+    "macosConfig": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "formats": {
+          "type": "array",
+          "items": { "type": "string", "enum": ["dmg"] }
+        },
+        "pyinstaller": { "$ref": "#/definitions/pyinstallerConfig" },
+        "bundle_identifier": { "type": "string" },
+        "minimum_system_version": { "type": "string" },
+        "category": { "type": "string" },
+        "copyright": { "type": "string" },
+        "high_resolution_capable": { "type": "boolean" },
+        "supports_automatic_graphics_switching": { "type": "boolean" },
+        "ui_element": { "type": "boolean" },
+        "sandboxed": { "type": "boolean" },
+        "dmg": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "volname": { "type": "string" },
+            "window_size": {
+              "type": "array",
+              "items": { "type": "integer" },
+              "minItems": 2,
+              "maxItems": 2
+            },
+            "window_pos": {
+              "type": "array",
+              "items": { "type": "integer" },
+              "minItems": 2,
+              "maxItems": 2
+            },
+            "icon_size": { "type": "integer" },
+            "icon_position": {
+              "type": "array",
+              "items": { "type": "integer" },
+              "minItems": 2,
+              "maxItems": 2
+            },
+            "app_drop_link": { "type": "boolean" },
+            "app_drop_x": { "type": "integer" },
+            "app_drop_y": { "type": "integer" },
+            "background": { "type": "string" },
+            "volicon": { "type": "string" },
+            "eula": { "type": "string" },
+            "format": { "type": "string" },
+            "filesystem": { "type": "string" },
+            "hide_extension": { "type": "boolean" },
+            "verbose": { "type": "boolean" }
+          }
+        },
+        "create_dmg": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "notarize": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "apple_id": { "type": "string" },
+            "team_id": { "type": "string" },
+            "password_env": { "type": "string" },
+            "profile": { "type": "string" }
+          }
+        }
+      }
+    },
+    "linuxConfig": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "formats": {
+          "type": "array",
+          "items": { "type": "string", "enum": ["deb", "rpm", "appimage"] }
+        },
+        "pyinstaller": { "$ref": "#/definitions/pyinstallerConfig" },
+        "deb": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "package": { "type": "string" },
+            "maintainer": { "type": "string" },
+            "section": { "type": "string" },
+            "priority": { "type": "string" },
+            "description": { "type": "string" },
+            "depends": { "$ref": "#/definitions/stringOrArray" },
+            "recommends": { "$ref": "#/definitions/stringOrArray" },
+            "suggests": { "$ref": "#/definitions/stringOrArray" },
+            "conflicts": { "$ref": "#/definitions/stringOrArray" },
+            "homepage": { "type": "string" },
+            "categories": { "$ref": "#/definitions/stringOrArray" },
+            "create_desktop_file": { "type": "boolean" },
+            "terminal": { "type": "boolean" },
+            "icon": { "type": "string" },
+            "preinst_script": { "type": "string" },
+            "postinst_script": { "type": "string" },
+            "prerm_script": { "type": "string" },
+            "postrm_script": { "type": "string" }
+          }
+        },
+        "rpm": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "name": { "type": "string" },
+            "version": { "type": "string" },
+            "summary": { "type": "string" },
+            "license": { "type": "string" },
+            "description": { "type": "string" },
+            "url": { "type": "string" },
+            "release": { "type": "string" },
+            "packager": { "type": "string" },
+            "requires": { "type": "array", "items": { "type": "string" } },
+            "build_requires": { "type": "array", "items": { "type": "string" } },
+            "extra_sources": { "type": "array", "items": { "type": "string" } },
+            "categories": { "$ref": "#/definitions/stringOrArray" },
+            "create_desktop_file": { "type": "boolean" },
+            "terminal": { "type": "boolean" },
+            "icon": { "type": "string" },
+            "pre_script": { "type": "string" },
+            "post_script": { "type": "string" },
+            "preun_script": { "type": "string" },
+            "postun_script": { "type": "string" }
+          }
+        },
+        "appimage": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "name": { "type": "string" },
+            "comment": { "type": "string" },
+            "generic_name": { "type": "string" },
+            "keywords": { "$ref": "#/definitions/stringOrArray" },
+            "categories": { "$ref": "#/definitions/stringOrArray" },
+            "terminal": { "type": "boolean" },
+            "icon": { "type": "string" }
+          }
+        }
+      }
+    }
+  },
+  "properties": {
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Application executable and package identifier name"
+    },
+    "display_name": {
+      "type": "string",
+      "description": "Human-readable application display name"
+    },
+    "version": {
+      "type": "string",
+      "description": "Application semantic version string"
+    },
+    "entry": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Python entry script path relative to project_dir"
+    },
+    "publisher": { "type": "string" },
+    "description": { "type": "string" },
+    "url": { "type": "string" },
+    "homepage": { "type": "string" },
+    "icon": { "type": "string" },
+    "license": { "type": "string" },
+    "readme": { "type": "string" },
+    "inno_setup_path": { "type": "string" },
+    "onefile": { "type": "boolean" },
+    "windowed": { "type": "boolean" },
+    "console": { "type": "boolean" },
+    "pyinstaller": { "$ref": "#/definitions/pyinstallerConfig" },
+    "windows": { "$ref": "#/definitions/windowsConfig" },
+    "macos": { "$ref": "#/definitions/macosConfig" },
+    "linux": { "$ref": "#/definitions/linuxConfig" },
     "platforms": {
       "type": "object",
       "additionalProperties": true,
       "properties": {
-        "windows": {
-          "type": "object",
-          "additionalProperties": true,
-          "properties": {
-            "formats": {
-              "type": "array",
-              "items": { "type": "string" }
-            },
-            "inno_setup": {
-              "type": "object",
-              "additionalProperties": true
-            },
-            "msi": {
-              "type": "object",
-              "additionalProperties": true
-            }
-          }
-        },
-        "macos": {
-          "type": "object",
-          "additionalProperties": true,
-          "properties": {
-            "formats": {
-              "type": "array",
-              "items": { "type": "string" }
-            },
-            "bundle_identifier": { "type": "string" },
-            "notarize": {
-              "type": "object",
-              "additionalProperties": true,
-              "properties": {
-                "apple_id": { "type": "string" },
-                "team_id": { "type": "string" },
-                "password_env": { "type": "string" },
-                "profile": { "type": "string" }
-              }
-            },
-            "create_dmg": {
-              "type": "object",
-              "additionalProperties": true
-            }
-          }
-        },
-        "linux": {
-          "type": "object",
-          "additionalProperties": true,
-          "properties": {
-            "formats": {
-              "type": "array",
-              "items": { "type": "string" }
-            },
-            "deb": {
-              "type": "object",
-              "additionalProperties": true
-            },
-            "rpm": {
-              "type": "object",
-              "additionalProperties": true
-            },
-            "appimage": {
-              "type": "object",
-              "additionalProperties": true
-            }
-          }
-        }
+        "windows": { "$ref": "#/definitions/windowsConfig" },
+        "macos": { "$ref": "#/definitions/macosConfig" },
+        "linux": { "$ref": "#/definitions/linuxConfig" }
       }
     },
     "platform_specific": {

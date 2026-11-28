@@ -1,417 +1,185 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""
-macOS 后处理器
-负责 macOS 平台特定的构建后处理操作
-"""
+"""macOS .app bundle post-processing: localization, Info.plist permissions, and signing."""
 
+import locale
+import plistlib
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+from unifypy.core import logutil
+from unifypy.core.config import extract_platform_section
 from unifypy.core.macos_permissions import CONFIG_TO_PLIST_MAPPING
 from unifypy.core.platforms import normalize_platform
-from pathlib import Path
-from typing import Optional
-from ...core import logutil
+
+
+def _extract_macos_config(config_manager) -> Dict[str, Any]:
+    """Read macOS configuration from ``ConfigManager`` or raw build config dict."""
+    if hasattr(config_manager, "get_platform_config"):
+        section = config_manager.get_platform_config("macos")
+        if isinstance(section, dict) and section:
+            return section
+    raw = getattr(config_manager, "raw_config", None) or {}
+    return extract_platform_section(raw, "macos")
 
 
 class MacOSPostProcessor:
-    """
-    macOS 平台后处理器.
-    处理 Info.plist 更新、代码签名等 macOS 特定操作.
-    """
+    """Post-process PyInstaller ``.app`` bundles on macOS."""
 
     def __init__(
         self,
         info_plist_updater,
         macos_codesigner,
         pyinstaller_builder,
-        verbose: bool = False
+        verbose: bool = False,
     ):
-        """
-        初始化 macOS 后处理器.
-
-        Args:
-            info_plist_updater: Info.plist 更新器实例
-            macos_codesigner: macOS 代码签名器实例
-            pyinstaller_builder: PyInstaller 配置构建器实例
-            verbose: 是否显示详细信息
-        """
         self.info_plist_updater = info_plist_updater
         self.macos_codesigner = macos_codesigner
         self.pyinstaller_builder = pyinstaller_builder
-        self.verbose = verbose
+        self.verbose: bool = verbose
 
-    def is_macos(self) -> bool:
-        """
-        检查当前是否为 macOS 平台.
-
-        Returns:
-            bool: 是否为 macOS
-        """
+    @staticmethod
+    def is_macos() -> bool:
         return normalize_platform() == "macos"
 
     def prepare_entitlements_config(
-        self,
-        config,
-        project_dir: Path,
-        args
+        self, config_manager, project_dir: Path, args: Any
     ) -> dict:
-        """
-        准备 macOS entitlements 配置（构建前处理）.
-
-        Args:
-            config: ConfigManager 实例
-            project_dir: 项目目录
-            args: 命令行参数
-
-        Returns:
-            dict: 更新后的配置字典（如果有变化）
-        """
         if not self.is_macos():
             return {}
 
-        # 默认 production entitlements；仅 --development 或 --debug 开启开发权限
+        # Default to production entitlements; opt into debug permissions only via --development/--debug.
         development = bool(
             getattr(args, "development", False) or getattr(args, "debug", False)
         )
-
-        # 更新配置以包含自动生成的 entitlements
-        # 注意：传递原始配置以保持 platforms 结构
-        updated_config = (
-            self.pyinstaller_builder.update_config_with_auto_entitlements(
-                config.raw_config, project_dir, development
-            )
+        return self.pyinstaller_builder.update_config_with_auto_entitlements(
+            config_manager.raw_config, project_dir, development
         )
-
-        return updated_config
 
     def process_built_app(
         self,
         app_name: str,
         dist_dir: Path,
-        config,
-        project_dir: Path
+        config_manager,
+        project_dir: Path,
     ) -> bool:
-        """
-        处理构建完成的 .app 包（构建后处理）.
-
-        Args:
-            app_name: 应用名称
-            dist_dir: 输出目录
-            config: ConfigManager 实例
-            project_dir: 项目目录
-
-        Returns:
-            bool: 是否处理成功
-        """
         if not self.is_macos():
             return True
 
         app_path = dist_dir / f"{app_name}.app"
-
         if not app_path.exists():
-            logutil.warn(f"⚠️ 未找到 .app 包: {app_path}")
+            logutil.warn(f"未找到 macOS .app 包: {app_path}")
             return False
 
-        # 写入本地化 display_name（Launchpad 需要 lproj 才能显示 CFBundleDisplayName）
-        display_name = config.get("display_name")
+        display_name = config_manager.get("display_name")
         if display_name and display_name != app_name:
             self._write_localized_display_name(app_path, display_name)
 
-        # Apply permission descriptions from config when missing from BUNDLE
-        if not self._update_info_plist(app_path, config):
-            logutil.error("⚠️ Info.plist 更新失败，继续尝试代码签名")
+        if not self._update_info_plist(app_path, config_manager):
+            logutil.warn("Info.plist 权限更新未完全成功，继续执行代码签名")
 
-        # 使用 entitlements 重新签名（确保权限生效）
         self._sign_app(app_path, project_dir)
 
-        # 验证 Info.plist 和代码签名
         if self.verbose:
-            logutil.info("🔍 验证 macOS .app 包配置...")
-            self._verify_info_plist(app_path, config)
-            self._verify_code_signature(app_path, project_dir)
+            self._verify_info_plist(app_path, config_manager)
+            self._verify_code_signature(app_path)
 
-        # 重命名 .app 为 display_name（Launchpad 直接显示文件名）
+        # Launchpad displays the .app bundle's filename directly when localized strings are cached.
         if display_name and display_name != app_name:
-            new_app_path = dist_dir / f"{display_name}.app"
-            if new_app_path.exists():
-                import shutil
-                shutil.rmtree(new_app_path)
-            app_path.rename(new_app_path)
-            logutil.info(f"✅ 已重命名: {app_name}.app → {display_name}.app")
+            renamed_app = dist_dir / f"{display_name}.app"
+            if renamed_app.exists():
+                shutil.rmtree(renamed_app)
+            app_path.rename(renamed_app)
+            if self.verbose:
+                logutil.info(f"已重命名应用包: {app_name}.app -> {display_name}.app")
 
         return True
 
-    def _write_localized_display_name(self, app_path: Path, display_name: str) -> None:
+    def _write_localized_display_name(
+        self, app_path: Path, display_name: str
+    ) -> None:
+        # Launchpad requires .lproj InfoPlist.strings to honor CFBundleDisplayName.
         resources_dir = app_path / "Contents" / "Resources"
-        for lproj in ("zh-Hans.lproj", "en.lproj", "Base.lproj"):
-            lproj_dir = resources_dir / lproj
-            lproj_dir.mkdir(parents=True, exist_ok=True)
-            strings_file = lproj_dir / "InfoPlist.strings"
-            strings_file.write_text(
-                f'"CFBundleDisplayName" = "{display_name}";\n'
-                f'"CFBundleName" = "{display_name}";\n',
-                encoding="utf-8",
-            )
-        if self.verbose:
-            logutil.info(f"✅ 已写入本地化显示名称: {display_name}")
+        escaped_name = display_name.replace('"', '\\"')
+        content = (
+            f'"CFBundleDisplayName" = "{escaped_name}";\n'
+            f'"CFBundleName" = "{escaped_name}";\n'
+        )
+        for locale_dir in ("zh-Hans.lproj", "en.lproj", "Base.lproj"):
+            target_dir = resources_dir / locale_dir
+            target_dir.mkdir(parents=True, exist_ok=True)
+            (target_dir / "InfoPlist.strings").write_text(content, encoding="utf-8")
 
-    def _update_info_plist(self, app_path: Path, config) -> bool:
-        """
-        更新 macOS .app 包中的 Info.plist 权限描述.
+    def _update_info_plist(self, app_path: Path, config_manager) -> bool:
+        macos_config = _extract_macos_config(config_manager)
+        if not macos_config:
+            return True
+        return self.info_plist_updater.update_app_info_plist(app_path, macos_config)
 
-        Args:
-            app_path: .app 包路径
-            config: ConfigManager 实例
+    def _sign_app(self, app_path: Path, project_dir: Path) -> None:
+        if not self.macos_codesigner.check_codesign_available():
+            logutil.warn("codesign 不可用，跳过 macOS 代码签名")
+            return
+        entitlements_path = self._find_entitlements_file(app_path, project_dir)
+        if not self.macos_codesigner.sign_app_with_entitlements(
+            app_path, entitlements_path
+        ):
+            logutil.warn("macOS ad-hoc 代码签名失败，应用可能无法获取系统隐私权限")
 
-        Returns:
-            bool: 是否更新成功
-        """
-        try:
-            # 获取 macOS 配置
-            macos_config = config._get_platform_config().get("macos", {})
-            if not macos_config:
-                # 从原始配置获取
-                raw_config = getattr(config, "raw_config", {})
-                if "platforms" in raw_config:
-                    macos_config = raw_config["platforms"].get("macos", {})
-
-            if not macos_config:
-                if self.verbose:
-                    logutil.warn("⚠️ 未找到 macOS 平台配置")
-                return True  # 没有配置不算失败
-
-            if self.verbose:
-                logutil.info("🔧 更新 macOS 权限描述...")
-
-            success = self.info_plist_updater.update_app_info_plist(
-                app_path, macos_config
-            )
-
-            if success:
-                if self.verbose:
-                    logutil.info("✅ Info.plist 权限描述更新完成")
-
-                    # 显示已添加的权限
-                    permissions = self.info_plist_updater.list_app_permissions(
-                        app_path
-                    )
-                    if permissions:
-                        logutil.info("📋 已配置的权限描述:")
-                        for key, desc in permissions.items():
-                            logutil.info(f"  • {key}: {desc[:60]}...")
-            else:
-                logutil.error("⚠️ Info.plist 权限描述更新失败")  # 错误信息始终显示
-
-            return success
-
-        except Exception as e:
-            logutil.error(f"❌ Info.plist 更新异常: {e}")
-            return False
-
-    def _sign_app(self, app_path: Path, project_dir: Path):
-        """
-        对 macOS .app 包执行 ad-hoc 代码签名以应用 entitlements.
-
-        Args:
-            app_path: .app 包路径
-            project_dir: 项目目录
-        """
-        try:
-            if self.verbose:
-                logutil.info(f"🔐 准备对 {app_path.name} 执行代码签名...")
-
-            # 检查 codesign 工具是否可用
-            if not self.macos_codesigner.check_codesign_available():
-                logutil.error("⚠️ codesign 工具不可用，跳过代码签名")  # 错误信息始终显示
-                return
-
-            # 查找 entitlements.plist 文件
-            entitlements_path = self._find_entitlements_file(
-                app_path, project_dir
-            )
-
-            # 执行签名
-            success = self.macos_codesigner.sign_app_with_entitlements(
-                app_path, entitlements_path
-            )
-
-            if success:
-                if self.verbose:
-                    logutil.info("✅ macOS 代码签名完成，权限应该已生效")
-            else:
-                logutil.error("⚠️ 代码签名失败，但应用仍可正常使用")  # 警告信息始终显示
-
-        except Exception as e:
-            logutil.error(f"❌ macOS 代码签名异常: {e}")
-
+    @staticmethod
     def _find_entitlements_file(
-        self,
-        app_path: Path,
-        project_dir: Path
+        app_path: Path, project_dir: Path
     ) -> Optional[Path]:
-        """
-        查找 entitlements.plist 文件.
-
-        Args:
-            app_path: .app 包路径
-            project_dir: 项目目录
-
-        Returns:
-            Optional[Path]: entitlements 文件路径，如果未找到则返回 None
-        """
-        # 首先检查项目根目录
-        project_entitlements = project_dir / "entitlements.plist"
-        if project_entitlements.exists():
-            if self.verbose:
-                logutil.info(f"📜 找到 entitlements 文件: {project_entitlements}")
-            return project_entitlements
-
-        # 如果没找到，检查 .app 包内的 entitlements
-        app_entitlements = app_path / "Contents" / "entitlements.plist"
-        if app_entitlements.exists():
-            if self.verbose:
-                logutil.info(f"📜 使用 .app 包内的 entitlements: {app_entitlements}")
-            return app_entitlements
-
+        for candidate in (
+            project_dir / "entitlements.plist",
+            app_path / "Contents" / "entitlements.plist",
+        ):
+            if candidate.is_file():
+                return candidate
         return None
 
-    def print_debug_info(self, command: list):
-        """
-        打印 PyInstaller 命令的调试信息（仅在 verbose 模式）.
-
-        Args:
-            command: PyInstaller 命令列表
-        """
-        if not self.verbose or not self.is_macos():
-            return
-
-        logutil.info("\n🔍 PyInstaller 命令调试:")
-        logutil.info(f"完整命令: {' '.join(command)}")
-
-        # 检查关键参数
-        if "--osx-bundle-identifier" in command:
-            idx = command.index("--osx-bundle-identifier")
-            if idx + 1 < len(command):
-                logutil.info(f"  Bundle ID: {command[idx + 1]}")
-
-        if "--osx-entitlements-file" in command:
-            idx = command.index("--osx-entitlements-file")
-            if idx + 1 < len(command):
-                entitlements_path = command[idx + 1]
-                logutil.info(f"  Entitlements: {entitlements_path}")
-                logutil.info(f"  文件存在: {Path(entitlements_path).exists()}")
-
-        logutil.info("")
-
-    def _verify_info_plist(self, app_path: Path, config) -> bool:
-        """
-        验证 Info.plist 是否包含所有必要的权限描述.
-
-        Args:
-            app_path: .app 包路径
-            config: ConfigManager 实例
-
-        Returns:
-            bool: 是否验证通过
-        """
+    def _verify_info_plist(self, app_path: Path, config_manager) -> bool:
         info_plist_path = app_path / "Contents" / "Info.plist"
-        if not info_plist_path.exists():
-            logutil.error("  ⚠️ Info.plist 不存在")
+        if not info_plist_path.is_file():
+            logutil.warn(f"Info.plist 不存在: {info_plist_path}")
             return False
 
         try:
-            import plistlib
-            with open(info_plist_path, 'rb') as f:
-                plist_data = plistlib.load(f)
-
-            # 获取 macOS 配置中定义的权限
-            macos_config = config._get_platform_config().get("macos", {})
-            if not macos_config:
-                raw_config = getattr(config, "raw_config", {})
-                if "platforms" in raw_config:
-                    macos_config = raw_config["platforms"].get("macos", {})
-
-            # 检查权限描述键映射 (shared CONFIG_TO_PLIST_MAPPING)
-            missing = []
-            present = []
-            for config_key, plist_key in CONFIG_TO_PLIST_MAPPING.items():
-                if config_key in macos_config:
-                    if plist_key in plist_data:
-                        present.append(plist_key)
-                    else:
-                        missing.append(plist_key)
-
-            if missing:
-                logutil.warn(f"  ⚠️ Info.plist 缺少权限描述: {', '.join(missing)}")
-                return False
-
-            if present:
-                logutil.info(f"  ✅ Info.plist 包含 {len(present)} 个权限描述")
-                for key in present:
-                    desc = plist_data[key]
-                    logutil.info(f"    • {key}: {desc[:50]}...")
-
-            return True
-
-        except Exception as e:
-            logutil.error(f"  ❌ Info.plist 验证异常: {e}")
+            with open(info_plist_path, "rb") as handle:
+                plist_data = plistlib.load(handle)
+        except (OSError, plistlib.InvalidFileException) as exc:
+            logutil.warn(f"读取 Info.plist 失败: {exc}")
             return False
 
-    def _verify_code_signature(self, app_path: Path, project_dir: Path) -> bool:
-        """
-        验证代码签名和 entitlements.
+        macos_config = _extract_macos_config(config_manager)
+        missing = [
+            plist_key
+            for cfg_key, plist_key in CONFIG_TO_PLIST_MAPPING.items()
+            if cfg_key in macos_config and plist_key not in plist_data
+        ]
+        if missing:
+            logutil.warn(f"Info.plist 缺少权限描述键: {', '.join(missing)}")
+            return False
+        return True
 
-        Args:
-            app_path: .app 包路径
-            project_dir: 项目目录
-
-        Returns:
-            bool: 是否验证通过
-        """
+    @staticmethod
+    def _verify_code_signature(app_path: Path) -> bool:
+        encoding = locale.getpreferredencoding(False) or "utf-8"
         try:
-            import subprocess
-            import locale
-
-            # 验证签名
             result = subprocess.run(
-                ['codesign', '-dv', '--verbose=4', str(app_path)],
+                ["codesign", "-dv", "--verbose=2", str(app_path)],
                 capture_output=True,
                 text=True,
-                encoding=locale.getpreferredencoding(False) or 'utf-8',
-                errors='replace',
+                encoding=encoding,
+                errors="replace",
             )
-
-            if result.returncode == 0:
-                logutil.info("  ✅ 代码签名验证通过")
-            else:
-                logutil.error(f"  ⚠️ 代码签名验证失败: {result.stderr}")
-                return False
-
-            # 检查 entitlements
-            entitlements_result = subprocess.run(
-                ['codesign', '-d', '--entitlements', ':-', str(app_path)],
-                capture_output=True,
-                text=True,
-                encoding=locale.getpreferredencoding(False) or 'utf-8',
-                errors='replace',
-            )
-
-            if entitlements_result.returncode == 0 and entitlements_result.stdout:
-                logutil.info("  ✅ Entitlements 已应用")
-                if self.verbose:
-                    # 显示 entitlements 内容摘要
-                    if 'com.apple.security.device.microphone' in entitlements_result.stdout:
-                        logutil.info("    • 麦克风权限")
-                    if 'com.apple.security.device.camera' in entitlements_result.stdout:
-                        logutil.info("    • 摄像头权限")
-                    if 'com.apple.security.files.user-selected.read-write' in entitlements_result.stdout:
-                        logutil.info("    • 文件访问权限")
-                    if 'com.apple.security.network.client' in entitlements_result.stdout:
-                        logutil.info("    • 网络客户端权限")
-            else:
-                logutil.warn("  ⚠️ 未检测到 entitlements")
-
-            return True
-
-        except Exception as e:
-            logutil.error(f"  ❌ 代码签名验证异常: {e}")
+        except OSError as exc:
+            logutil.warn(f"执行 codesign 校验失败: {exc}")
             return False
+
+        if result.returncode != 0:
+            logutil.warn(f"代码签名校验未通过: {result.stderr.strip()}")
+            return False
+        return True

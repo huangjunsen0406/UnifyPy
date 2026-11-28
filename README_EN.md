@@ -8,15 +8,15 @@ UnifyPy 2.0 is an enterprise-grade cross-platform Python application packaging t
 
 ### ✨ Core Features
 
-- **🔄 Multi-Platform Support (64-bit)**: Windows (EXE), macOS (DMG), Linux (DEB+RPM)
-- **⚡ Parallel Building**: Support multi-format parallel generation, significantly improving build efficiency
-- **🛡️ Enterprise Features**: Automatic rollback, session management, intelligent error handling
-- **🎨 Excellent Experience**: Rich progress bars, staged display, detailed logging
-- **🔧 Complete Configuration**: Support 30+ PyInstaller parameters, JSON configuration
-- **📦 Automated Tools**: Automatic download and management of third-party tools
-- **🍎 macOS Permission Management**: Auto-generate permission files, code signing support
-- **📊 Smart Path Handling**: Automatic resolution of relative paths to absolute paths
-- **🧩 Plugin Architecture**: Event-driven plugin system with engine and event bus, support external plugin extensions
+- **🔄 Multi-Platform Support (64-bit)**: Windows (`exe` / `msi`), macOS (`dmg` + notarization), Linux (`deb` / `rpm` / `appimage`)
+- **⚡ Parallel Building**: Multi-format parallel generation to significantly speed up multi-target releases
+- **🛡️ Enterprise Features**: Automatic rollback, session management, actionable error diagnostics
+- **🎨 Dual-Native Terminal Output**: Live 5-line rolling log window on interactive TTYs (auto-collapses on stage completion) and native collapsible `::group::` blocks on GitHub Actions
+- **🔧 Validated Configuration**: 30+ PyInstaller parameters with optional JSON Schema validation
+- **📦 Automated Tooling**: Single-probe memoized tool detection and SHA256-verified tool downloads
+- **🍎 macOS Permissions & Signing**: Standard-library `plistlib` generation for `entitlements.plist` and `Info.plist`, ad-hoc / Developer ID signing, and `notarytool` notarization
+- **🖼️ Cross-Platform Icon Conversion**: Automatic `PNG → ICO` (Windows) and `PNG → ICNS` (macOS) conversion
+- **🧩 Plugin Architecture**: Fail-fast event-driven lifecycle engine supporting external plugins
 
 ## 📦 Installation
 
@@ -27,8 +27,15 @@ UnifyPy 2.0 is an enterprise-grade cross-platform Python application packaging t
 
 ### Install UnifyPy
 
+> 💡 **Note**: UnifyPy invokes `PyInstaller` inside the active Python environment to analyze imports—install it into the **target project's virtual environment**.
+
 ```bash
-pip install unifypy
+# pip (recommended with [schema] extra for build.json validation)
+pip install "unifypy[schema]"
+
+# uv-managed projects (recommended as a dev dependency inside .venv)
+uv add --dev "unifypy[schema]"
+uv run unifypy . --config build.json
 ```
 
 ### Platform-Specific Tools
@@ -68,10 +75,10 @@ The wizard will guide you through:
 unifypy . --config build.json
 
 # Quick packaging via command line
-unifypy . --name myapp --version 1.0.0 --entry main.py --onefile
+unifypy . --name myapp --app-version 1.0.0 --entry main.py --onefile
 
 # Multi-format parallel build
-unifypy . --config build_multiformat.json --parallel --max-workers 4
+unifypy . --config build_comprehensive.json --parallel --max-workers 4
 
 # Verbose output mode
 unifypy . --config build.json --verbose
@@ -106,62 +113,57 @@ unifypy . --config build.json --dry-run
 }
 ```
 
-### Configuration File Example
+### Configuration File Example (Top-Level Shared + Per-OS Overrides)
 
-Create `build.json` configuration file:
+Create `build.json` — **define shared metadata and `pyinstaller` options once at the top level; per-OS sections (`windows` / `macos` / `linux`) inherit top-level values automatically unless explicitly overridden** (legacy `platforms.<os>` nesting remains 100% supported):
 
 ```json
 {
   "name": "MyApp",
-  "display_name": "My Application", 
+  "display_name": "My Application",
   "version": "1.0.0",
-  "publisher": "My Company",
+  "publisher": "My Company <dev@example.com>",
+  "description": "My Cross-Platform Python Application",
+  "url": "https://example.com/myapp",
   "entry": "main.py",
   "icon": "assets/icon.png",
-  
+  "license": "LICENSE",
+
   "pyinstaller": {
     "onefile": false,
     "windowed": true,
-    "clean": true,
-    "noconfirm": true,
     "add_data": ["assets:assets", "config:config"],
-    "hidden_import": ["requests", "json", "tkinter"]
+    "hidden_import": ["requests"]
   },
-  
-  "platforms": {
-    "windows": {
-      "pyinstaller": {
-        "add_data": ["assets;assets", "config;config"]
-      },
-      "inno_setup": {
-        "create_desktop_icon": true,
-        "create_start_menu_icon": true,
-        "languages": ["english", "chinesesimplified"],
-        "license_file": "LICENSE",
-        "setup_icon": "assets/installer.ico"
-      }
+
+  "windows": {
+    "pyinstaller": {
+      "contents_directory": "."
     },
-    "macos": {
-      "bundle_identifier": "com.mycompany.myapp",
-      "microphone_usage_description": "Microphone access required for voice features",
-      "camera_usage_description": "Camera access required for video features",
-      "dmg": {
-        "volname": "MyApp Installer",
-        "window_size": [600, 400],
-        "icon_size": 100
-      }
+    "inno_setup": {
+      "create_desktop_icon": true,
+      "create_start_menu_icon": true,
+      "run_after_install": true,
+      "languages": ["english", "chinesesimplified"]
+    }
+  },
+
+  "macos": {
+    "bundle_identifier": "com.mycompany.myapp",
+    "microphone_usage_description": "Microphone access required for voice features",
+    "camera_usage_description": "Camera access required for video features",
+    "dmg": {
+      "window_size": [600, 400],
+      "icon_size": 100
+    }
+  },
+
+  "linux": {
+    "deb": {
+      "depends": ["python3 (>= 3.8)", "libgtk-3-0"]
     },
-    "linux": {
-      "deb": {
-        "package": "myapp",
-        "depends": ["python3 (>= 3.8)", "libgtk-3-0"],
-        "description": "My Python Application"
-      },
-      "rpm": {
-        "summary": "My Python Application",
-        "license": "MIT",
-        "url": "https://example.com/myapp"
-      }
+    "rpm": {
+      "license": "MIT"
     }
   },
 
@@ -181,12 +183,13 @@ unifypy <project_dir> [options]
 ### Basic Information Parameters
 | Parameter | Description | Example |
 |-----------|-------------|---------|
-| `project_dir` | Python project root directory path (required) | `. or /path/to/project` |
+| `project_dir` | Python project root directory path (defaults to `.`) | `. or /path/to/project` |
 | `--config CONFIG` | Configuration file path (JSON format) | `--config build.json` |
 | `--name NAME` | Application name | `--name MyApp` |
 | `--display-name DISPLAY_NAME` | Application display name | `--display-name "My Application"` |
 | `--entry ENTRY` | Entry Python file | `--entry main.py` |
-| `--version VERSION` | Application version | `--version 1.0.0` |
+| `--app-version VERSION` | Application version | `--app-version 1.0.0` |
+| `--version` | Print UnifyPy tool version and exit | `--version` |
 | `--publisher PUBLISHER` | Publisher name | `--publisher "My Company"` |
 
 ### File and Resource Parameters
@@ -201,8 +204,9 @@ unifypy <project_dir> [options]
 | Parameter | Description | Example |
 |-----------|-------------|---------|
 | `--onefile` | Generate single-file executable | `--onefile` |
+| `--onedir`, `--no-onefile` | Generate directory bundle (overrides `onefile: true` in config) | `--onedir` |
 | `--windowed` | Windowed mode (no console) | `--windowed` |
-| `--console` | Console mode | `--console` |
+| `--console` | Console mode (overrides `windowed: true` in config) | `--console` |
 
 ### Build Control Options
 | Parameter | Description | Example |
@@ -210,7 +214,12 @@ unifypy <project_dir> [options]
 | `--skip-exe` | Skip executable build | `--skip-exe` |
 | `--skip-installer` | Skip installer build | `--skip-installer` |
 | `--clean` | Clean previous build files | `--clean` |
-| `--format FORMAT` | Specify output format | `--format dmg` |
+| `--init` | Launch inline interactive wizard to generate `build.json` | `--init` |
+| `--dry-run` | Run config validation, tool check, and staging check without building | `--dry-run` |
+| `--format FORMAT` | Specify output format (`exe`,`msi`,`dmg`,`deb`,`rpm`,`appimage`) | `--format dmg` |
+| `--notarize` | Submit macOS artifact to Apple `notarytool` and staple ticket | `--notarize` |
+| `--allow-auto-install` | Auto-install missing tools (**enabled by default**; Inno Setup remains manual) | `--allow-auto-install` |
+| `--no-allow-auto-install` | Disable auto-install and print setup instructions only | `--no-allow-auto-install` |
 
 ### Tool Path Options
 | Parameter | Description | Example |
@@ -445,14 +454,16 @@ After the wizard completes, it displays a prompt explaining how to manually edit
 ## 📋 Supported Packaging Formats
 
 ### Windows
-- **EXE** (Inno Setup) - Standard installer
+- **EXE** (Inno Setup) - Standard wizard installer
+- **MSI** (WiX Toolset) - Windows Installer package (experimental)
 
 ### macOS
-- **DMG** - Disk image installer
+- **DMG** - Disk image installer (bundled `create-dmg`, supports `--notarize`)
 
 ### Linux
 - **DEB** - Debian/Ubuntu package
-- **RPM** - Red Hat/CentOS package
+- **RPM** - RHEL/CentOS/Fedora package
+- **AppImage** - Portable single-file bundle
 
 ## ⚙️ Configuration File Details
 
@@ -525,14 +536,12 @@ Including:
 
 ### 📝 Configuration Example Files
 
-The project provides multiple complete configuration examples for reference:
+The project provides strictly validated configuration examples for reference:
 
 | File | Description |
 |------|-------------|
-| `build.json` | Basic configuration example |
-| `build_multiformat.json` | Multi-format packaging configuration example |
-| `build_comprehensive.json` | **Complete Feature Demonstration**, including all available configuration items |
-| `build_macos_permissions_example.json` | Detailed macOS permissions configuration example |
+| `build.json` | Minimal quick-start configuration |
+| `build_comprehensive.json` | **Complete Feature Reference**, covering Windows/macOS/Linux multi-format and permission options |
 
 **View Complete Configuration**:
 
@@ -550,7 +559,7 @@ UnifyPy 2.0 supports multi-format parallel building to significantly improve bui
 
 ```bash
 # Enable parallel building
-unifypy . --config build_multiformat.json --parallel
+unifypy . --config build_comprehensive.json --parallel
 
 # Specify number of worker threads
 unifypy . --parallel --max-workers 4
@@ -700,85 +709,88 @@ bus.subscribe(BUILD_EXECUTABLE, self.build, priority=50)
 ### Core Component Interactions
 
 ```mermaid
-graph TD
-    A[Engine] --> B[EventBus]
-    A --> C[BuildContext]
+flowchart TD
+    CLI["CLI Entry & Wizard (__main__.py / cli/)"] --> Engine["Engine"]
+    Engine --> Bus["EventBus (Priority Ordered + Fail-Fast)"]
+    Engine --> Ctx["BuildContext"]
 
-    B --> D[ProgressPlugin]
-    B --> E[ConfigPlugin]
-    B --> F[PyInstallerPlugin]
-    B --> G[PackagingPlugin]
-    B --> H[RollbackPlugin]
-    B --> I[External Plugins...]
+    Bus --> PCfg["ConfigPlugin / EnvironmentPlugin / DryRunPlugin"]
+    Bus --> PExe["PyInstallerPlugin"]
+    Bus --> PPkg["PackagingPlugin / ParallelBuilder / MacOSNotarizePlugin"]
+    Bus --> PRb["AutoRollbackPlugin / SummaryPlugin / CleanupPlugin"]
 
-    E --> J[ConfigManager]
-    J --> K[Path Resolution]
+    PCfg --> CfgMgr["ConfigManager (Schema + 3-Layer Merge + Path Resolution)"]
+    PCfg --> ToolMgr["ToolManager (Memoized Probe + SHA256 Downloads)"]
 
-    G --> L[PackagerRegistry]
-    L --> M[WindowsPackager]
-    L --> N[MacOSPackager]
-    L --> O[LinuxPackager]
+    PExe --> SpecBuilder["PyInstallerConfigBuilder + spec_renderer.py"]
+    PExe --> IconConv["IconConverter (PNG -> ICNS / ICO)"]
+    PExe --> MacPost["MacOSPostProcessor (plistlib + codesign)"]
 
-    H --> P[RollbackManager]
+    PPkg --> Reg["PackagerRegistry + BasePackager"]
+    Reg --> WinPkg["Windows: InnoSetupPackager (iss_builder) & MSIPackager"]
+    Reg --> MacPkg["macOS: DMGPackager (create-dmg)"]
+    Reg --> LinPkg["Linux: common.py + DEB / RPM / AppImage"]
+
+    PExe --> Runner["SilentRunner Live Line Streaming (shell=False default)"]
+    Reg --> Runner
+    Runner --> Prog["ProgressManager (TTY 5-Line Tail / GitHub ::group::)"]
 ```
 
 ### Build Process
 
-1. **Initialization Phase (ON_START)**
-   - Initialize progress manager
-   - Create build context
-   - Load external plugins
+1. **Initialization Phase (`ON_START`)**
+   - Start adaptive `ProgressManager` (TTY live rolling tail / GitHub Actions `::group::`)
+   - Initialize `BuildContext` and load external plugins
 
-2. **Config Loading Phase (LOAD_CONFIG)**
-   - Parse command line arguments
-   - Load and merge configuration files
-   - Smart path resolution (relative→absolute)
+2. **Config Loading Phase (`LOAD_CONFIG`)**
+   - Validate against Draft-07 JSON Schema (when `[schema]` is installed)
+   - Merge Global → Platform → CLI arguments (supporting `--onedir` / `--console` overrides)
+   - Resolve relative asset paths against the target project directory
 
-3. **Environment Check Phase (ENVIRONMENT_CHECK)**
-   - Validate project structure and dependencies
-   - Check tool availability
-   - Platform compatibility check
+3. **Environment Check Phase (`ENVIRONMENT_CHECK`)**
+   - Probe and memoize packaging tool paths once per run via `ToolManager`
+   - Perform SHA256-verified tool downloads or print setup instructions (supports `--dry-run`)
 
-4. **Preparation Phase (PREPARE)**
-   - Create build directories and temporary files
-   - Initialize rollback system
-   - macOS permission file auto-generation
+4. **Preparation Phase (`PREPARE`)**
+   - Prepare staging/output directories and clean previous artifacts on `--clean`
+   - Initialize `RollbackManager` session snapshot
 
-5. **Executable Building (BUILD_EXECUTABLE)**
-   - PyInstaller configuration building
-   - Automatic icon format conversion
-   - macOS Info.plist update and code signing
+5. **Executable Building (`BUILD_EXECUTABLE`)**
+   - Convert icons (`PNG → ICNS / ICO`) and render `.spec` via pure `spec_renderer.py`
+   - Stream `pyinstaller -y` output line-by-line via `SilentRunner`
+   - Update macOS `Info.plist` / `entitlements.plist` via `plistlib` and run `codesign`
 
-6. **Installer Generation (GENERATE_INSTALLERS)**
-   - Select appropriate packager based on platform
-   - Support parallel building of multiple formats
-   - Auto-validate output files
+6. **Installer Generation (`GENERATE_INSTALLERS`)**
+   - Dispatch OS packagers via `PackagerRegistry` (serial or `ParallelBuilder`)
+   - Optionally submit macOS artifacts to `notarytool` and `stapler`
 
-7. **Success Completion (ON_SUCCESS)**
-   - Display build results summary
-   - Output file manifest
-
-8. **Exit Cleanup (ON_EXIT)**
-   - Clean temporary files
-   - Save rollback data
-   - Close progress manager
+7. **Completion & Cleanup (`ON_SUCCESS` / `ON_EXIT`)**
+   - Render borderless, copy-friendly artifact table without path truncation
+   - Clean temporary staging directories and persist `.unifypy/` cache metadata
 
 ## 📁 Project Structure
 
 ```
 UnifyPy/
-├── pyproject.toml      # Project configuration and dependencies
-├── build.json         # Standard configuration example
-└── unifypy/          # Source code package
-    ├── __main__.py   # CLI entry point
-    ├── cli/          # Command-line interface
-    ├── core/         # Core modules (engine, event_bus, plugin, config...)
-    ├── plugins/      # Built-in plugins (progress, config, pyinstaller, packaging...)
-    ├── platforms/    # Platform packagers (windows, macos, linux)
-    ├── pyinstaller/  # PyInstaller integration
-    ├── templates/    # Template files
-    ├── tools/        # Built-in tools
-    └── utils/        # Utility modules
+├── pyproject.toml              # Package metadata, dependencies, Ruff & Pytest config
+├── build.json                  # Minimal quick-start configuration example
+├── build_comprehensive.json    # Complete schema-validated configuration reference
+├── docs/                       # Bilingual advanced configuration guides
+├── tests/                      # Unit test suite (pytest)
+└── unifypy/                    # Source package
+    ├── __main__.py             # Unified CLI entry point
+    ├── cli/                    # Argument parser & interactive/ inline wizard
+    ├── core/                   # Engine, EventBus, BuildContext, ConfigManager, FormatResolver
+    ├── plugins/                # Priority-ordered lifecycle stage plugins
+    ├── pyinstaller/            # Option tables, PyInstallerConfigBuilder & pure spec_renderer.py
+    ├── platforms/              # BasePackager, PackagerRegistry & OS packagers
+    │   ├── windows/            # Inno Setup (.exe / iss_builder.py) & WiX (.msi)
+    │   ├── macos/              # DMGPackager & MacOSPostProcessor
+    │   └── linux/              # Shared common.py + DEB / RPM / AppImage
+    ├── schemas/                # build.schema.json (Draft-07)
+    ├── templates/              # Inno Setup & packaging templates
+    ├── tools/                  # Bundled create-dmg script & tool manifests
+    └── utils/                  # paths.py, ProgressManager, SilentRunner, ToolManager, IconConverter
 ```
 
 ## 🔍 Troubleshooting
@@ -800,11 +812,11 @@ unifypy . --config build.json --clean --verbose
 unifypy . --config build.json --development --verbose
 
 # Check generated permission files
-cat auto_generated_entitlements.plist
+cat entitlements.plist
 ```
 - Check permission descriptions in configuration file
-- Ensure Bundle ID format is correct (com.company.appname)
-- Refer to `build_macos_permissions_example.json`
+- Ensure Bundle ID format is correct (`com.company.appname`)
+- Refer to [PERMISSIONS.md](PERMISSIONS.md) and `build_comprehensive.json`
 
 **Q: Linux dependencies missing?**
 ```bash
@@ -863,6 +875,38 @@ unifypy . --config build.json --verbose
 - Let tools automatically convert icon formats (PNG→ICNS/ICO)
 - Test dependency compatibility across different platforms
 - **Important**: Relative paths in config files are automatically resolved to absolute paths relative to project directory
+
+## Advanced Notes
+
+### JSON Schema Validation (Optional)
+
+When `jsonschema` is installed, `build.json` is validated against `unifypy/schemas/build.schema.json` (Draft-07) at load time:
+
+```bash
+pip install "unifypy[schema]"
+```
+
+### macOS Notarization (`--notarize`)
+
+Submit built `.app` / `.dmg` artifacts to Apple notarization via `notarytool` + `stapler` (requires Xcode Command Line Tools and a valid Developer ID signing certificate):
+
+```bash
+export UNIFYPY_APPLE_ID="you@example.com"
+export UNIFYPY_TEAM_ID="TEAMID"
+export UNIFYPY_APPLE_PASSWORD="app-specific-password"
+# Or use a stored keychain profile:
+# export UNIFYPY_NOTARY_PROFILE="AC_PASSWORD"
+
+unifypy . --config build.json --notarize
+```
+
+### Windows MSI (Experimental)
+
+Build `.msi` installers via WiX Toolset (`candle` and `light` in `PATH`):
+
+```bash
+unifypy . --config build.json --format msi
+```
 
 ## 📄 License
 

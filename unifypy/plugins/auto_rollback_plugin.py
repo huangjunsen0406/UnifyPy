@@ -1,156 +1,158 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
+"""Automatic filesystem rollback tracking around build preparation and execution."""
 
+import shutil
 from pathlib import Path
+from typing import Iterable, Optional
 
-from unifypy.core.plugin import BasePlugin
 from unifypy.core.event_bus import EventBus
-from unifypy.core.events import ON_START, PREPARE, ON_ERROR, ON_SUCCESS
-from unifypy.utils.rollback import RollbackManager
+from unifypy.core.events import ON_ERROR, ON_START, ON_SUCCESS, PREPARE
+from unifypy.core.plugin import BasePlugin
 from unifypy.utils.file_ops import FileOperations
+from unifypy.utils.rollback import RollbackManager
+
+_DEFAULT_IGNORED_NAMES = (
+    "__pycache__",
+    ".DS_Store",
+    ".git",
+    ".gitignore",
+    "*.pyc",
+    "*.pyo",
+    "*.log",
+)
 
 
 class _RollbackFileOps(FileOperations):
-    """包装 FileOperations，使用 RollbackManager 进行安全操作跟踪。"""
+    """Decorator around ``FileOperations`` recording reversible changes via ``RollbackManager``."""
 
-    def __init__(self, base_ops: FileOperations, rb: RollbackManager, excluded_roots=None, ignore_patterns=None):
+    def __init__(
+        self,
+        base_ops: FileOperations,
+        rollback_manager: RollbackManager,
+        excluded_roots: Optional[Iterable[Path]] = None,
+        ignore_patterns: Optional[Iterable[str]] = None,
+    ):
         super().__init__()
         self._base = base_ops
-        self._rb = rb
-        self._excluded_roots = [Path(p).resolve() for p in (excluded_roots or [])]
-        self._ignore_patterns = ignore_patterns or ["__pycache__", ".DS_Store", ".git", ".gitignore", "*.pyc", "*.pyo", "*.log"]
+        self._rollback = rollback_manager
+        self._excluded_roots = [Path(p).resolve() for p in (excluded_roots or ())]
+        self._ignore_patterns = tuple(ignore_patterns or _DEFAULT_IGNORED_NAMES)
 
-    def _is_excluded(self, p: Path) -> bool:
-        p = p.resolve()
-        for root in self._excluded_roots:
-            try:
-                if root in p.parents or p == root:
-                    return True
-            except Exception:
-                continue
-        return False
+    def _is_excluded(self, target: Path) -> bool:
+        resolved = target.resolve()
+        return any(
+            resolved == root or root in resolved.parents
+            for root in self._excluded_roots
+        )
 
-    def _is_ignored_file(self, p: Path) -> bool:
-        name = p.name
-        # 简单匹配通配符后缀
-        for pat in self._ignore_patterns:
-            if pat == name:
-                return True
-            if pat.startswith("*.") and name.endswith(pat[1:]):
+    def _is_ignored_file(self, target: Path) -> bool:
+        name = target.name
+        for pattern in self._ignore_patterns:
+            if pattern == name or (
+                pattern.startswith("*.") and name.endswith(pattern[1:])
+            ):
                 return True
         return False
 
-    def ensure_dir(self, dir_path: str):
-        p = Path(dir_path)
-        if self._is_excluded(p):
-            return self._base.ensure_dir(dir_path)
-        if not p.exists():
-            self._rb.safe_create_dir(p)
-        else:
+    def ensure_dir(self, dir_path: str) -> None:
+        target = Path(dir_path)
+        if self._is_excluded(target) or target.exists():
             self._base.ensure_dir(dir_path)
-
-    def remove_dir(self, dir_path: str):
-        p = Path(dir_path)
-        if not p.exists():
             return
-        # 对临时/输出目录不做回滚追踪
-        if self._is_excluded(p):
-            return self._base.remove_dir(str(p))
-        # 递归安全删除文件，保留空目录（不强制删）
-        self._safe_remove_dir(p)
+        self._rollback.safe_create_dir(target)
 
-    def _safe_remove_dir(self, p: Path):
-        for item in p.iterdir():
+    def remove_dir(self, dir_path: str) -> None:
+        target = Path(dir_path)
+        if not target.exists():
+            return
+        if self._is_excluded(target):
+            self._base.remove_dir(str(target))
+            return
+        self._backup_and_remove_tree(target)
+
+    def _backup_and_remove_tree(self, directory: Path) -> None:
+        for item in directory.iterdir():
             if item.is_file():
                 if not self._is_ignored_file(item):
-                    self._rb.safe_delete_file(item)
+                    self._rollback.safe_delete_file(item)
             elif item.is_dir():
-                self._safe_remove_dir(item)
-        # 尝试删除空目录（非必须）
+                self._backup_and_remove_tree(item)
         try:
-            p.rmdir()
-        except Exception:
+            directory.rmdir()
+        except OSError:
             pass
 
     def create_temp_dir(self, prefix: str = "unifypy_") -> str:
-        path = self._base.create_temp_dir(prefix)
+        temp_path = self._base.create_temp_dir(prefix)
+        self._rollback.track_dir_creation(Path(temp_path))
+        return temp_path
+
+
+def _prune_old_sessions(rollback_manager: RollbackManager, keep_count: int) -> None:
+    if keep_count <= 0:
+        return
+    stale_sessions = rollback_manager.list_rollback_sessions()[keep_count:]
+    for session_id in stale_sessions:
+        backup_dir = rollback_manager.rollback_dir / f"backup_{session_id}"
+        log_file = rollback_manager.rollback_dir / f"operations_{session_id}.json"
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
         try:
-            self._rb.track_dir_creation(Path(path))
-        except Exception:
-            pass
-        return path
+            if log_file.exists():
+                log_file.unlink()
+        except OSError:
+            continue
 
 
 class AutoRollbackPlugin(BasePlugin):
     name = "auto_rollback"
-    # 在 prepare(40) 之前安装包装，且晚于 config(20)/env(30)
-    priority = 35
+    priority = 35  # Wraps file_ops right before PreparePlugin (40)
 
-    def register(self, bus: EventBus):
-        self._bus = bus
+    def register(self, bus: EventBus) -> None:
         bus.subscribe(ON_START, self.on_start, priority=18)
         bus.subscribe(PREPARE, self.on_prepare, priority=self.priority)
         bus.subscribe(ON_ERROR, self.on_error, priority=4)
         bus.subscribe(ON_SUCCESS, self.on_success, priority=91)
 
-    def on_start(self, ctx):
+    def on_start(self, ctx) -> None:
         if getattr(ctx.args, "no_rollback", False):
             ctx.state["rollback_enabled"] = False
             return
+
+        rollback_manager = RollbackManager(ctx.project_dir, ctx.progress)
         ctx.state["rollback_enabled"] = True
-        ctx.state["rollback_manager"] = RollbackManager(ctx.project_dir, ctx.progress)
-        # 清理老旧会话，仅保留最近 3 次
-        try:
-            rb = ctx.state["rollback_manager"]
-            keep = getattr(ctx.args, "rollback_keep", 3) or 0
-            if keep > 0:
-                sessions = rb.list_rollback_sessions()
-                if len(sessions) > keep:
-                    for sid in sessions[keep:]:
-                        # 删除旧备份与记录
-                        try:
-                            # 删除备份目录
-                            backup_dir = rb.rollback_dir / f"backup_{sid}"
-                            if backup_dir.exists():
-                                import shutil
-                                shutil.rmtree(backup_dir, ignore_errors=True)
-                            # 删除操作日志
-                            log_file = rb.rollback_dir / f"operations_{sid}.json"
-                            if log_file.exists():
-                                log_file.unlink()
-                        except Exception:
-                            pass
-        except Exception:
-            pass
+        ctx.state["rollback_manager"] = rollback_manager
 
-    def on_prepare(self, ctx):
-        if not ctx.state.get("rollback_enabled"):
-            return
-        rb = ctx.state.get("rollback_manager")
-        if rb and ctx.file_ops:
-            # 用包装替换文件操作
-            excluded = [ctx.dist_dir, ctx.installer_dir, ctx.project_dir / ".unifypy", ctx.project_dir / ".unifypy_rollback", ctx.project_dir / "build"]
-            ctx.file_ops = _RollbackFileOps(ctx.file_ops, rb, excluded_roots=excluded)
+        keep_count = getattr(ctx.args, "rollback_keep", 3) or 0
+        _prune_old_sessions(rollback_manager, keep_count)
 
-    def on_error(self, ctx):
-        rb = ctx.state.get("rollback_manager")
-        if not rb:
+    def on_prepare(self, ctx) -> None:
+        if not ctx.state.get("rollback_enabled") or not ctx.file_ops:
             return
-        try:
-            rb.rollback()
-        except Exception:
-            pass
-        # 无论回滚是否成功，都清理当前会话，避免堆积
-        try:
-            rb.cleanup()
-        except Exception:
-            pass
+        rollback_manager = ctx.state.get("rollback_manager")
+        if not rollback_manager:
+            return
 
-    def on_success(self, ctx):
-        rb = ctx.state.get("rollback_manager")
-        if not rb:
+        excluded = (
+            ctx.dist_dir,
+            ctx.installer_dir,
+            ctx.project_dir / ".unifypy",
+            ctx.project_dir / ".unifypy_rollback",
+            ctx.project_dir / "build",
+        )
+        ctx.file_ops = _RollbackFileOps(
+            ctx.file_ops, rollback_manager, excluded_roots=excluded
+        )
+
+    def on_error(self, ctx) -> None:
+        rollback_manager: Optional[RollbackManager] = ctx.state.get("rollback_manager")
+        if not rollback_manager:
             return
-        try:
-            rb.cleanup()
-        except Exception:
-            pass
+        rollback_manager.rollback()
+        rollback_manager.cleanup()
+
+    def on_success(self, ctx) -> None:
+        rollback_manager: Optional[RollbackManager] = ctx.state.get("rollback_manager")
+        if rollback_manager:
+            rollback_manager.cleanup()
