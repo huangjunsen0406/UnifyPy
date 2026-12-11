@@ -44,19 +44,6 @@ class InfoPlistUpdater:
                 plist_data[plist_key] = str(description)
                 updated_keys += 1
 
-        if macos_config.get("audio_usage_description") or macos_config.get(
-            "microphone_usage_description"
-        ):
-            bg_modes = plist_data.get("UIBackgroundModes")
-            if not isinstance(bg_modes, list):
-                bg_modes = []
-            if "audio" not in bg_modes:
-                bg_modes.append("audio")
-            plist_data["UIBackgroundModes"] = bg_modes
-
-        if macos_config.get("audio_usage_description"):
-            plist_data["AVAudioSessionCategoryPlayAndRecord"] = True
-
         try:
             with open(plist_path, "wb") as handle:
                 plistlib.dump(plist_data, handle)

@@ -20,6 +20,7 @@ class ParallelBuilder:
         self.progress = progress_manager
         self.max_workers: int = max_workers or min(4, (os.cpu_count() or 1) + 1)
         self._executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
+        self.generated_outputs: Dict[str, Path] = {}
 
     def __enter__(self) -> "ParallelBuilder":
         self._executor = concurrent.futures.ThreadPoolExecutor(
@@ -69,11 +70,14 @@ class ParallelBuilder:
             futures.append((format_type, future))
 
         results: Dict[str, bool] = {}
+        self.generated_outputs = {}
         total = len(futures)
         for index, (format_type, future) in enumerate(futures, start=1):
             try:
                 ok, output_path = future.result(timeout=600)
                 results[format_type] = ok
+                if ok and output_path:
+                    self.generated_outputs[format_type] = output_path
                 if self.progress:
                     progress_pct = int(80 * index / max(1, total))
                     self.progress.update_stage(STAGE_NAME, progress_pct)

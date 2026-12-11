@@ -69,7 +69,9 @@ def test_process_built_app_calls_update_info_plist(tmp_path):
     sign_mock.assert_called_once()
 
 
-def test_process_built_app_continues_sign_when_plist_update_fails(tmp_path):
+def test_process_built_app_fails_fast_when_plist_update_fails(tmp_path):
+    import pytest
+
     app_name = "MyApp"
     dist_dir = tmp_path / "dist"
     dist_dir.mkdir()
@@ -87,7 +89,7 @@ def test_process_built_app_continues_sign_when_plist_update_fails(tmp_path):
     with patch.object(processor, "is_macos", return_value=True), patch.object(
         processor, "_update_info_plist", return_value=False
     ), patch.object(processor, "_sign_app") as sign_mock:
-        ok = processor.process_built_app(app_name, dist_dir, config, tmp_path)
+        with pytest.raises(RuntimeError, match="Info.plist"):
+            processor.process_built_app(app_name, dist_dir, config, tmp_path)
 
-    assert ok is True
-    sign_mock.assert_called_once_with(app_path, tmp_path)
+    sign_mock.assert_not_called()

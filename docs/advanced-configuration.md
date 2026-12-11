@@ -10,15 +10,19 @@ UnifyPy 的 `pyinstaller` 配置节中的所有选项都会直接转换为 PyIns
 
 | 配置项 | 类型 | 说明 | PyInstaller 参数 | 使用场景 |
 |--------|------|------|-----------------|---------|
-| `hidden_import` | array | 手动指定隐藏导入的模块 | `--hidden-import` | 动态导入、插件系统、条件加载 |
-| `exclude_module` | array | 排除不需要的模块 | `--exclude-module` | 减小包体积，排除如 tkinter, matplotlib 等大型库 |
-| `runtime_hook` | array | 运行时钩子脚本路径 | `--runtime-hook` | 程序启动前执行的 Python 脚本，用于环境设置 |
+| `hidden_import` | string / array | 手动指定隐藏导入的模块 | `--hidden-import` | 动态导入、插件系统、条件加载 |
+| `exclude_module` | string / array | 排除不需要的模块 | `--exclude-module` | 减小包体积，排除如 tkinter, matplotlib 等大型库 |
+| `runtime_hook` | string / array | 运行时钩子脚本路径 | `--runtime-hook` | 程序启动前执行的 Python 脚本，用于环境设置 |
+| `add_data` / `add_binary` | string / array | 附加数据或动态库（支持 glob 通配符如 `vendor/*.dylib:.`） | `--add-data` / `--add-binary` | 打包静态资源或外部动态库 |
 | `splash` | string | 启动画面图片路径 | `--splash` | 应用启动时显示图片（需 PyInstaller 4.1+） |
-| `collect_submodules` | array | 收集某包的所有子模块 | `--collect-submodules` | 批量包含复杂库的所有子模块 |
-| `collect_data` | array | 收集某包的数据文件 | `--collect-data` | 包含库的资源文件 |
-| `collect_all` | array | 收集某包的所有内容 | `--collect-all` | 最完整的收集方式，适合复杂第三方库 |
+| `collect_submodules` | string / array | 收集某包的所有子模块 | `.spec` `collect_submodules()` | 批量包含复杂库的所有子模块 |
+| `collect_data` | string / array | 收集某包的数据文件 | `.spec` `collect_data_files()` | 包含库的资源文件 |
+| `collect_binaries` | string / array | 收集某包的动态库 | `.spec` `collect_dynamic_libs()` | 包含库的 `.dylib`/`.so`/`.dll` |
+| `collect_all` | string / array | 收集某包的所有内容 | `.spec` `collect_all()` | 最完整的收集方式，适合复杂第三方库 |
+| `copy_metadata` / `recursive_copy_metadata` | string / array | 复制包发行元数据 | `.spec` `copy_metadata()` | 依赖 `importlib.metadata` 的包 |
 | `upx_exclude` | array | 排除 UPX 压缩的文件 | `--upx-exclude` | 某些 DLL/SO 压缩后无法运行时使用 |
-| `optimize` | integer | Python 优化级别 (0-2) | `-O` | 0=不优化, 1=移除断言, 2=移除文档字符串 |
+| `optimize` | integer | Python 优化级别 (0-2) | `Analysis(optimize=...)` | 0=不优化, 1=移除断言, 2=移除文档字符串 |
+| `distpath` / `workpath` / `upx_dir` / `log_level` | string | PyInstaller 执行期路径与日志级别 | 对应 CLI 参数 | 自定义输出目录、缓存目录与日志详细度 |
 | `strip` | boolean | 剥离调试符号 | `--strip` | 减小可执行文件大小（Linux/macOS） |
 | `key` | string | 字节码加密密钥 | `--key` | 基本的代码保护（⚠️ 非强加密） |
 
@@ -66,8 +70,9 @@ UnifyPy 的 `pyinstaller` 配置节中的所有选项都会直接转换为 PyIns
 | 配置项 | 类型 | 说明 | 使用场景 |
 |--------|------|------|---------|
 | `target_architecture` | string | 目标架构 | `x86_64`, `arm64`, `universal2`（支持 Apple Silicon） |
-| `codesign_identity` | string | 代码签名证书 | 商业发布、公证认证 |
-| `osx_entitlements_file` | string | 自定义权限文件路径 | 需要特殊权限配置时 |
+| `osx_bundle_identifier` | string | Bundle ID 回退值 | 未设 `platforms.macos.bundle_identifier` 时自动回退 |
+| `codesign_identity` | string | 代码签名证书（`"-"` 表示强制 ad-hoc） | 商业发布、公证认证（优先级低于环境变量与 `macos.codesign_identity`） |
+| `osx_entitlements_file` | string | 自定义权限文件路径（按 `project_dir` 解析） | 存在时复用；若文件不存在会警告并自动按当前 macOS 配置重建 |
 
 **示例**：
 
@@ -185,6 +190,12 @@ UnifyPy 的 `platforms.macos` 配置会更新生成的 .app 包中的 Info.plist
 | `category` | string | 应用分类 | `LSApplicationCategoryType` |
 | `high_resolution_capable` | boolean | 支持 Retina 显示 | `NSHighResolutionCapable` |
 | `supports_automatic_graphics_switching` | boolean | 支持自动切换显卡 | `NSSupportsAutomaticGraphicsSwitching` |
+| `disable_library_validation` | boolean | 关闭库验证（非沙盒默认 `true`） | Entitlement (`disable-library-validation`) |
+| `allow_jit` | boolean | 允许 JIT 执行内存 | Entitlement (`allow-jit`) |
+| `allow_unsigned_executable_memory` | boolean | 允许未签名可执行内存 | Entitlement (`allow-unsigned-executable-memory`) |
+| `allow_dyld_environment_variables` | boolean | 允许 dyld 环境变量 | Entitlement (`allow-dyld-environment-variables`) |
+| `print_access` | boolean | 打印机访问权限 | Entitlement (`com.apple.security.print`) |
+| `nested_codesign` | array | 嵌套组件由内向外签名列表（`{path, entitlements?}`） | `codesign` 逐目标签名（外层不加 `--deep`） |
 
 #### 权限配置
 
@@ -218,6 +229,7 @@ UnifyPy 的 `platforms.macos.dmg` 配置会传递给 create-dmg 工具。
 | `background` | string | 背景图片路径 | `--background` |
 | `format` | string | 磁盘格式 | `--format` |
 | `eula` | string | 许可协议文件 | `--eula` |
+| `hide_extension` | boolean / string / array | 隐藏指定文件扩展名（`true` 默认隐藏 `.app`） | `--hide-extension <file>` |
 
 ### 官方文档
 

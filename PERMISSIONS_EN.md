@@ -295,10 +295,14 @@ UnifyPy automatically maps permission descriptions to the appropriate entitlemen
 }
 ```
 
-- More flexible permissions
-- Can access broader system resources
+- More flexible permissions, suitable for direct distribution and Apple Notarization
 - Uses `com.apple.security.device.audio-input` for microphone
-- Suitable for most desktop applications
+- Defaults to `com.apple.security.cs.disable-library-validation = true` so PyInstaller's embedded `libpython` and third-party wheel dylibs load cleanly under Hardened Runtime (set `"disable_library_validation": false` if all bundled binaries share your Team ID and you want strict library validation)
+- Optional production runtime entitlements without enabling `--development`:
+  - `"allow_jit": true` → `com.apple.security.cs.allow-jit`
+  - `"allow_unsigned_executable_memory": true` → `com.apple.security.cs.allow-unsigned-executable-memory`
+  - `"allow_dyld_environment_variables": true` → `com.apple.security.cs.allow-dyld-environment-variables`
+  - `"print_access": true` → `com.apple.security.print`
 
 ### Sandboxed (Mac App Store)
 
@@ -318,21 +322,31 @@ UnifyPy automatically maps permission descriptions to the appropriate entitlemen
 - Requires explicit file access permissions
 - Automatically adds: `com.apple.security.app-sandbox = true`
 
+## Signing Behavior & Entitlements Precedence
+
+- **Ad-hoc signing (default `identity="-"`)**: runs `codesign --force --sign -` **without** `--options runtime`, avoiding Library Validation launch crashes on unsigned/ad-hoc PyInstaller apps—no `--development` flag needed.
+- **Real certificate (Developer ID via `UNIFYPY_CODESIGN_IDENTITY` or `macos.codesign_identity`)**: enables `--options runtime --timestamp` and enforces `codesign --verify --deep --strict` (signing or verification failure aborts the build).
+- **Nested helper / framework signing**: configure `platforms.macos.nested_codesign` with per-target `path` and optional `entitlements` to sign inside-out without `--deep`, preserving helper-specific entitlements.
+- **Entitlements file precedence**:
+  1. Explicit `osx_entitlements_file` (resolved relative to `project_dir`): validated and reused if present; if missing on disk, UnifyPy warns and regenerates it from the current `platforms.macos` config.
+  2. Existing `<project_dir>/entitlements.plist`: treated as user-managed, validated, and reused.
+  3. Auto-generated `<project_dir>/build/entitlements.plist`: regenerated fresh on every build so switching from `--development` back to production never leaves stale `get-task-allow` permissions in your repository root.
+
 ## Development Mode
 
-Enable development mode for testing unsigned applications:
+Production entitlements are the default (no debug keys). Pass `--development` (or `--debug`) only when you explicitly need debugger attachment or broad local development permissions:
 
 ```bash
-python main.py . --config build.json --development
+unifypy . --config build.json --development
 ```
 
-Development mode automatically adds:
+Development mode additionally adds:
 
-- `com.apple.security.get-task-allow` (Debugging)
-- `com.apple.security.cs.allow-jit` (JIT compilation for Python)
-- `com.apple.security.cs.allow-unsigned-executable-memory` (Python runtime)
-- `com.apple.security.cs.disable-library-validation` (Dynamic libraries)
-- `com.apple.security.cs.allow-dyld-environment-variables` (Environment variables)
+- `com.apple.security.get-task-allow` (Debugger attachment; rejected by Apple Notarization)
+- `com.apple.security.cs.allow-jit` (JIT compilation)
+- `com.apple.security.cs.allow-unsigned-executable-memory` (Unsigned executable memory)
+- `com.apple.security.cs.disable-library-validation` (Disable library validation)
+- `com.apple.security.cs.allow-dyld-environment-variables` (Dynamic linker environment variables)
 - Enhanced file system access permissions
 - AppleScript automation permissions
 

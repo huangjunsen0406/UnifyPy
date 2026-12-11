@@ -53,14 +53,24 @@ class DMGPackager(BasePackager):
             identity = resolve_codesign_identity(self.config)
             if identity:
                 signer = MacOSCodeSigner(verbose=bool(dmg_options.get("verbose", False)))
-                if signer.check_codesign_available():
-                    if not signer.sign_artifact(output_path, identity):
-                        if self.progress:
-                            self.progress.warning(
-                                f"DMG 开发者证书签名失败 ({identity})，公证可能无法通过"
-                            )
-                    elif self.progress:
-                        self.progress.info(f"已使用开发者证书签名 DMG: {output_path.name}")
+                if not signer.check_codesign_available():
+                    if self.progress:
+                        self.progress.on_error(
+                            RuntimeError(
+                                f"codesign 不可用，无法使用开发者证书签名 DMG ({identity})"
+                            ),
+                            self.stage_name,
+                        )
+                    return False
+                if not signer.sign_artifact(output_path, identity):
+                    if self.progress:
+                        self.progress.on_error(
+                            RuntimeError(f"DMG 开发者证书签名失败 ({identity})"),
+                            self.stage_name,
+                        )
+                    return False
+                if self.progress:
+                    self.progress.info(f"已使用开发者证书签名 DMG: {output_path.name}")
             return True
 
         if self.progress:
@@ -117,8 +127,15 @@ class DMGPackager(BasePackager):
 
         if dmg_options.get("filesystem"):
             command.extend(["--filesystem", str(dmg_options["filesystem"])])
-        if dmg_options.get("hide_extension"):
-            command.append("--hide-extension")
+        hide_ext = dmg_options.get("hide_extension")
+        if hide_ext is True:
+            command.extend(["--hide-extension", app_path.name])
+        elif isinstance(hide_ext, str) and hide_ext.strip():
+            command.extend(["--hide-extension", hide_ext.strip()])
+        elif isinstance(hide_ext, list):
+            for item in hide_ext:
+                if isinstance(item, str) and item.strip():
+                    command.extend(["--hide-extension", item.strip()])
         if dmg_options.get("verbose"):
             command.append("--hdiutil-verbose")
 

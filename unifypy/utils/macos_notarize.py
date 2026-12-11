@@ -4,11 +4,64 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
 from typing import Any, Dict, Optional
+
+_SUBMIT_TIMEOUT_SECONDS = 3600
+_STAPLE_TIMEOUT_SECONDS = 120
+_TEXT_REJECTED_STATUS_RE = re.compile(
+    r"status\s*:\s*(invalid|rejected)", re.IGNORECASE
+)
+
+
+def _redact_secret(text: str, secret: Optional[str]) -> str:
+    """Replace any occurrence of *secret* in *text* with a placeholder."""
+    if not text or not secret:
+        return text
+    return text.replace(secret, "***")
+
+
+def _validate_notary_submission_output(
+    stdout: str, password: Optional[str] = None
+) -> None:
+    """Verify ``xcrun notarytool submit --wait --output-format json`` returned Accepted."""
+    cleaned = (stdout or "").strip()
+    if not cleaned:
+        return
+
+    try:
+        payload = json.loads(cleaned)
+    except json.JSONDecodeError:
+        if _TEXT_REJECTED_STATUS_RE.search(cleaned):
+            raise RuntimeError(
+                f"notarytool 公证未通过: {_redact_secret(cleaned, password)}"
+            )
+        return
+
+    if not isinstance(payload, dict) or "status" not in payload:
+        return
+
+    status = str(payload.get("status") or "").strip()
+    if status.lower() == "accepted":
+        return
+
+    submission_id = str(payload.get("id") or "").strip()
+    message = _redact_secret(str(payload.get("message") or "").strip(), password)
+    id_hint = f", id={submission_id}" if submission_id else ""
+    msg_hint = f" ({message})" if message else ""
+    log_hint = (
+        f"，可执行 `xcrun notarytool log {submission_id} ...` 查看详细公证日志"
+        if submission_id
+        else ""
+    )
+    raise RuntimeError(
+        f"notarytool 公证未通过: status={status}{id_hint}{msg_hint}{log_hint}"
+    )
 
 
 def can_notarize() -> bool:
@@ -116,6 +169,8 @@ def notarize_and_staple(
             str(path),
             "--keychain-profile",
             profile,
+            "--output-format",
+            "json",
             "--wait",
         ]
     elif apple_id and team_id and password:
@@ -130,6 +185,8 @@ def notarize_and_staple(
             team_id,
             "--password",
             password,
+            "--output-format",
+            "json",
             "--wait",
         ]
     else:
@@ -153,14 +210,21 @@ def notarize_and_staple(
             submit_cmd,
             capture_output=True,
             text=True,
-            timeout=3600,
+            timeout=_SUBMIT_TIMEOUT_SECONDS,
         )
-    except subprocess.TimeoutExpired as e:
-        raise RuntimeError(f"notarytool 超时: {e}") from e
+    except subprocess.TimeoutExpired:
+        # Never embed TimeoutExpired directly because it contains the full argv (including --password).
+        raise RuntimeError(
+            f"notarytool 提交超时（超过 {_SUBMIT_TIMEOUT_SECONDS} 秒）: {path.name}"
+        ) from None
 
     if result.returncode != 0:
-        detail = (result.stderr or result.stdout or "").strip()
+        detail = _redact_secret(
+            (result.stderr or result.stdout or "").strip(), password
+        )
         raise RuntimeError(f"notarytool 提交失败: {detail}")
+
+    _validate_notary_submission_output(result.stdout or "", password=password)
 
     staple_cmd = ["xcrun", "stapler", "staple", str(path)]
     if progress:
@@ -170,13 +234,17 @@ def notarize_and_staple(
             staple_cmd,
             capture_output=True,
             text=True,
-            timeout=120,
+            timeout=_STAPLE_TIMEOUT_SECONDS,
         )
-    except subprocess.TimeoutExpired as e:
-        raise RuntimeError(f"stapler 超时: {e}") from e
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(
+            f"stapler 装订超时（超过 {_STAPLE_TIMEOUT_SECONDS} 秒）: {path.name}"
+        ) from None
 
     if staple.returncode != 0:
-        detail = (staple.stderr or staple.stdout or "").strip()
+        detail = _redact_secret(
+            (staple.stderr or staple.stdout or "").strip(), password
+        )
         raise RuntimeError(f"stapler staple 失败: {detail}")
 
     if progress:

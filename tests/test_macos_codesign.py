@@ -24,9 +24,19 @@ def test_resolve_codesign_identity_precedence(monkeypatch):
     monkeypatch.setenv("UNIFYPY_CODESIGN_IDENTITY", "Developer ID Application: Env (ENV)")
     assert resolve_codesign_identity(cfg) == "Developer ID Application: Env (ENV)"
 
-    # Explicit "-" means ad-hoc, never treated as a Developer ID
+    # Explicit "-" means ad-hoc, never treated as a Developer ID and overrides lower-precedence certs
     monkeypatch.setenv("UNIFYPY_CODESIGN_IDENTITY", "-")
-    assert resolve_codesign_identity({"macos": {"codesign_identity": "-"}}) is None
+    assert resolve_codesign_identity(cfg) is None
+    monkeypatch.delenv("UNIFYPY_CODESIGN_IDENTITY", raising=False)
+    assert (
+        resolve_codesign_identity(
+            {
+                "pyinstaller": {"codesign_identity": "Developer ID Application: Top (TOP)"},
+                "macos": {"codesign_identity": "-"},
+            }
+        )
+        is None
+    )
 
 
 def test_sign_app_uses_adhoc_by_default_and_timestamp_for_developer_id(tmp_path):
@@ -38,11 +48,15 @@ def test_sign_app_uses_adhoc_by_default_and_timestamp_for_developer_id(tmp_path)
     signer = MacOSCodeSigner(verbose=False)
     signer.codesign_path = "/usr/bin/codesign"
 
-    ok_res = SimpleNamespace(returncode=0, stderr="")
+    ok_res = SimpleNamespace(returncode=0, stderr="", stdout="")
     with patch("subprocess.run", return_value=ok_res) as run_mock:
         assert signer.sign_app_with_entitlements(app_dir, entitlements) is True
+        # No pre-stripping call; only one codesign invocation
+        assert run_mock.call_count == 1
         cmd = run_mock.call_args_list[-1][0][0]
         assert "--sign" in cmd and cmd[cmd.index("--sign") + 1] == "-"
+        assert "--options" not in cmd
+        assert "runtime" not in cmd
         assert "--timestamp" not in cmd
         assert "--entitlements" in cmd
 
@@ -52,10 +66,16 @@ def test_sign_app_uses_adhoc_by_default_and_timestamp_for_developer_id(tmp_path)
             signer.sign_app_with_entitlements(app_dir, entitlements, identity=dev_id)
             is True
         )
+        assert run_mock.call_count == 1
         cmd = run_mock.call_args_list[-1][0][0]
         assert cmd[cmd.index("--sign") + 1] == dev_id
         assert "--timestamp" in cmd
         assert "--options" in cmd and "runtime" in cmd
+
+    with patch("subprocess.run", return_value=ok_res) as run_mock:
+        assert signer.verify_app_signature(app_dir) is True
+        cmd = run_mock.call_args[0][0]
+        assert cmd == ["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app_dir)]
 
 
 def test_post_processor_passes_resolved_identity_to_codesigner(tmp_path, monkeypatch):

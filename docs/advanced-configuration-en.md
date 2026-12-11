@@ -10,15 +10,19 @@ All options in UnifyPy's `pyinstaller` configuration section will be directly co
 
 | Configuration | Type | Description | PyInstaller Parameter | Use Case |
 |--------------|------|-------------|----------------------|----------|
-| `hidden_import` | array | Manually specify hidden imported modules | `--hidden-import` | Dynamic imports, plugin systems, conditional loading |
-| `exclude_module` | array | Exclude unnecessary modules | `--exclude-module` | Reduce package size, exclude large libraries like tkinter, matplotlib |
-| `runtime_hook` | array | Runtime hook script paths | `--runtime-hook` | Python scripts executed before program starts, for environment setup |
+| `hidden_import` | string / array | Manually specify hidden imported modules | `--hidden-import` | Dynamic imports, plugin systems, conditional loading |
+| `exclude_module` | string / array | Exclude unnecessary modules | `--exclude-module` | Reduce package size, exclude large libraries like tkinter, matplotlib |
+| `runtime_hook` | string / array | Runtime hook script paths | `--runtime-hook` | Python scripts executed before program starts, for environment setup |
+| `add_data` / `add_binary` | string / array | Extra data files or binaries (supports glob wildcards such as `vendor/*.dylib:.`) | `--add-data` / `--add-binary` | Bundle static assets or native libraries |
 | `splash` | string | Splash screen image path | `--splash` | Display image when application starts (requires PyInstaller 4.1+) |
-| `collect_submodules` | array | Collect all submodules of a package | `--collect-submodules` | Batch include all submodules of complex libraries |
-| `collect_data` | array | Collect data files of a package | `--collect-data` | Include library resource files |
-| `collect_all` | array | Collect all content of a package | `--collect-all` | Most complete collection method, suitable for complex third-party libraries |
+| `collect_submodules` | string / array | Collect all submodules of a package | `.spec` `collect_submodules()` | Batch include all submodules of complex libraries |
+| `collect_data` | string / array | Collect data files of a package | `.spec` `collect_data_files()` | Include library resource files |
+| `collect_binaries` | string / array | Collect dynamic libraries of a package | `.spec` `collect_dynamic_libs()` | Include native `.dylib`/`.so`/`.dll` files |
+| `collect_all` | string / array | Collect all content of a package | `.spec` `collect_all()` | Most complete collection method, suitable for complex third-party libraries |
+| `copy_metadata` / `recursive_copy_metadata` | string / array | Copy package distribution metadata | `.spec` `copy_metadata()` | Packages relying on `importlib.metadata` |
 | `upx_exclude` | array | Exclude files from UPX compression | `--upx-exclude` | Use when some DLLs/SOs cannot run after compression |
-| `optimize` | integer | Python optimization level (0-2) | `-O` | 0=no optimization, 1=remove assertions, 2=remove docstrings |
+| `optimize` | integer | Python optimization level (0-2) | `Analysis(optimize=...)` | 0=no optimization, 1=remove assertions, 2=remove docstrings |
+| `distpath` / `workpath` / `upx_dir` / `log_level` | string | PyInstaller runtime paths and log level | Matching CLI flags | Customize output/work directories and verbosity |
 | `strip` | boolean | Strip debug symbols | `--strip` | Reduce executable file size (Linux/macOS) |
 | `key` | string | Bytecode encryption key | `--key` | Basic code protection (⚠️ not strong encryption) |
 
@@ -66,8 +70,9 @@ All options in UnifyPy's `pyinstaller` configuration section will be directly co
 | Configuration | Type | Description | Use Case |
 |--------------|------|-------------|----------|
 | `target_architecture` | string | Target architecture | `x86_64`, `arm64`, `universal2` (supports Apple Silicon) |
-| `codesign_identity` | string | Code signing certificate | Commercial release, notarization |
-| `osx_entitlements_file` | string | Custom entitlements file path | When special permissions configuration is needed |
+| `osx_bundle_identifier` | string | Bundle ID fallback | Used when `platforms.macos.bundle_identifier` is unset |
+| `codesign_identity` | string | Code signing certificate (`"-"` forces ad-hoc) | Commercial release, notarization (lower precedence than env var and `macos.codesign_identity`) |
+| `osx_entitlements_file` | string | Custom entitlements path (resolved via `project_dir`) | Reused if present; warns and auto-regenerates if missing |
 
 **Example**:
 
@@ -185,6 +190,12 @@ UnifyPy's `platforms.macos` configuration will update the Info.plist file in the
 | `category` | string | Application category | `LSApplicationCategoryType` |
 | `high_resolution_capable` | boolean | Support Retina display | `NSHighResolutionCapable` |
 | `supports_automatic_graphics_switching` | boolean | Support automatic graphics switching | `NSSupportsAutomaticGraphicsSwitching` |
+| `disable_library_validation` | boolean | Disable library validation (defaults to `true` when non-sandboxed) | Entitlement (`disable-library-validation`) |
+| `allow_jit` | boolean | Allow JIT executable memory | Entitlement (`allow-jit`) |
+| `allow_unsigned_executable_memory` | boolean | Allow unsigned executable memory | Entitlement (`allow-unsigned-executable-memory`) |
+| `allow_dyld_environment_variables` | boolean | Allow dyld environment variables | Entitlement (`allow-dyld-environment-variables`) |
+| `print_access` | boolean | Printing access | Entitlement (`com.apple.security.print`) |
+| `nested_codesign` | array | Inside-out nested signing targets (`{path, entitlements?}`) | Per-target `codesign` (outer bundle signed without `--deep`) |
 
 #### Permission Configuration
 
@@ -218,6 +229,7 @@ UnifyPy's `platforms.macos.dmg` configuration will be passed to the create-dmg t
 | `background` | string | Background image path | `--background` |
 | `format` | string | Disk format | `--format` |
 | `eula` | string | License agreement file | `--eula` |
+| `hide_extension` | boolean / string / array | Hide extension on DMG items (`true` hides the `.app` extension) | `--hide-extension <file>` |
 
 ### Official Documentation
 

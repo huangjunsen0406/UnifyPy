@@ -3,13 +3,14 @@
 """Lifecycle plugin building OS-specific installers and optional macOS notarization."""
 
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 from unifypy.core.event_bus import EventBus
 from unifypy.core.events import GENERATE_INSTALLERS
 from unifypy.core.formats import resolve_requested_formats
 from unifypy.core.plugin import BasePlugin
 from unifypy.utils.parallel_builder import ParallelBuilder
+from unifypy.utils.paths import resolve_against_project
 
 STAGE_NAME = "安装包生成"
 
@@ -38,11 +39,28 @@ class PackagingPlugin(BasePlugin):
                 ctx.progress.complete_stage(STAGE_NAME)
             return
 
+        py_config = ctx.config.get_pyinstaller_config()
+        if py_config.get("distpath"):
+            ctx.dist_dir = resolve_against_project(
+                str(py_config["distpath"]), ctx.project_dir
+            )
+        if platform == "macos" and py_config.get("onefile") and "dmg" in requested_formats:
+            err = ValueError(
+                "macOS 下 onefile=True 仅生成裸可执行文件而非 .app 应用包，"
+                "无法直接打包为 DMG；请设置 onefile=false，或附加 --skip-installer。"
+            )
+            if ctx.progress:
+                ctx.progress.on_error(err, STAGE_NAME)
+            raise err
+
         source_artifact = self._resolve_source_artifact(ctx, platform)
         resolved_build_config = ctx.config.preprocess_paths(ctx.config.merged_config)
 
         total_formats = len(requested_formats)
         success_count = 0
+        generated_installers: List[Path] = []
+        if hasattr(ctx, "state") and isinstance(ctx.state, dict):
+            ctx.state["generated_installers"] = generated_installers
 
         if getattr(ctx.args, "parallel", False) and total_formats > 1:
             try:
@@ -59,22 +77,30 @@ class PackagingPlugin(BasePlugin):
                         cache_manager=ctx.cache_manager,
                     )
                     success_count = sum(1 for ok in results.values() if ok)
+                    for fmt in requested_formats:
+                        if results.get(fmt) and fmt in builder.generated_outputs:
+                            generated_installers.append(builder.generated_outputs[fmt])
             except Exception as exc:
+                err = RuntimeError(f"并行构建失败: {exc}")
                 if ctx.progress:
-                    ctx.progress.on_error(RuntimeError(f"并行构建失败: {exc}"), STAGE_NAME)
+                    ctx.progress.on_error(err, STAGE_NAME)
+                raise err from exc
         else:
             for index, fmt in enumerate(requested_formats, start=1):
                 weight = int(80 * index / total_formats)
-                if self._build_single_format(
+                built_path = self._build_single_format(
                     ctx, platform, fmt, source_artifact, resolved_build_config, weight
-                ):
+                )
+                if built_path is not None:
                     success_count += 1
+                    generated_installers.append(built_path)
 
         if success_count == 0:
             err = RuntimeError("所有格式的安装包生成均失败")
             if ctx.progress:
                 ctx.progress.on_error(err, STAGE_NAME)
-        elif success_count < total_formats and ctx.progress:
+            raise err
+        if success_count < total_formats and ctx.progress:
             ctx.progress.warning(f"部分安装包生成失败 ({success_count}/{total_formats} 成功)")
 
         if getattr(ctx.args, "notarize", False) and success_count > 0:
@@ -106,12 +132,12 @@ class PackagingPlugin(BasePlugin):
         source_artifact: Path,
         resolved_build_config: dict,
         progress_weight: int,
-    ) -> bool:
+    ) -> Optional[Path]:
         packager_class = ctx.packager_registry.get_packager(platform, format_type)
         if not packager_class:
             if ctx.progress:
                 ctx.progress.warning(f"不支持的打包格式: {platform}/{format_type}")
-            return False
+            return None
 
         packager = packager_class(
             ctx.progress,
@@ -144,16 +170,16 @@ class PackagingPlugin(BasePlugin):
                 if ctx.progress:
                     ctx.progress.update_stage(STAGE_NAME, progress_weight)
                     ctx.progress.success(f"已生成 {format_type.upper()}: {output_path}")
-                return True
+                return output_path
             if ctx.progress:
                 ctx.progress.warning(f"{format_type.upper()} 安装包生成失败")
-            return False
+            return None
         except Exception as exc:
             if ctx.progress:
                 ctx.progress.on_error(
                     RuntimeError(f"{format_type.upper()} 打包失败: {exc}"), STAGE_NAME
                 )
-            return False
+            return None
 
     def _maybe_notarize(self, ctx, platform: str, source_artifact: Path) -> None:
         from unifypy.utils.macos_notarize import (
@@ -213,8 +239,14 @@ class PackagingPlugin(BasePlugin):
 
     @staticmethod
     def _locate_notarize_target(ctx, source_artifact: Path):
-        if ctx.installer_dir and ctx.installer_dir.exists():
-            dmgs = sorted(ctx.installer_dir.glob("*.dmg"))
+        state = getattr(ctx, "state", None)
+        generated = state.get("generated_installers") if isinstance(state, dict) else None
+        if isinstance(generated, list):
+            dmgs = [
+                Path(p)
+                for p in generated
+                if str(p).lower().endswith(".dmg") and Path(p).exists()
+            ]
             if dmgs:
                 return dmgs[-1]
 
@@ -223,7 +255,8 @@ class PackagingPlugin(BasePlugin):
         candidates = []
         if display_name:
             candidates.append(ctx.dist_dir / f"{display_name}.app")
-        candidates.append(ctx.dist_dir / f"{app_name}.app")
+        if app_name:
+            candidates.append(ctx.dist_dir / f"{app_name}.app")
         candidates.append(source_artifact)
 
         for candidate in candidates:

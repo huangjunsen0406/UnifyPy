@@ -115,6 +115,27 @@
         "supports_automatic_graphics_switching": { "type": "boolean" },
         "ui_element": { "type": "boolean" },
         "sandboxed": { "type": "boolean" },
+        "disable_library_validation": { "type": "boolean" },
+        "allow_jit": { "type": "boolean" },
+        "allow_unsigned_executable_memory": { "type": "boolean" },
+        "allow_dyld_environment_variables": { "type": "boolean" },
+        "print_access": { "type": "boolean" },
+        "nested_codesign": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              { "type": "string" },
+              {
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                  "path": { "type": "string" },
+                  "entitlements": { "type": ["string", "null"] }
+                }
+              }
+            ]
+          }
+        },
         "dmg": {
           "type": "object",
           "additionalProperties": true,

@@ -4,9 +4,9 @@
 from pathlib import Path
 from typing import Optional
 
-from unifypy.core.plugin import BasePlugin
 from unifypy.core.event_bus import EventBus
 from unifypy.core.events import ON_SUCCESS
+from unifypy.core.plugin import BasePlugin
 
 
 class SummaryPlugin(BasePlugin):
@@ -25,11 +25,24 @@ class SummaryPlugin(BasePlugin):
             if exe_path is not None and exe_path.exists():
                 output_info["可执行文件"] = str(exe_path)
 
-        # 安装包
-        if not getattr(ctx.args, "skip_installer", False) and ctx.installer_dir.exists():
-            installer_files = [str(p) for p in ctx.installer_dir.iterdir() if p.is_file()]
+        # 安装包（优先展示本轮实际生成的产物，避免展示目录残留旧包）
+        if not getattr(ctx.args, "skip_installer", False):
+            state = getattr(ctx, "state", None)
+            recorded = (
+                state.get("generated_installers") if isinstance(state, dict) else None
+            )
+            if isinstance(recorded, list):
+                installer_files = [str(p) for p in recorded if Path(p).exists()]
+            elif ctx.installer_dir.exists():
+                installer_files = [
+                    str(p) for p in ctx.installer_dir.iterdir() if p.is_file()
+                ]
+            else:
+                installer_files = []
             if installer_files:
-                output_info["安装包"] = installer_files[0] if len(installer_files) == 1 else installer_files
+                output_info["安装包"] = (
+                    installer_files[0] if len(installer_files) == 1 else installer_files
+                )
 
         if ctx.progress:
             ctx.progress.show_success(output_info)

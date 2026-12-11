@@ -805,15 +805,15 @@ unifypy . --config build.json --clean --verbose
 
 **Q: macOS权限配置问题？**
 ```bash
-# 使用开发模式自动生成权限文件
-unifypy . --config build.json --development --verbose
+# 查看自动生成的权限文件（默认生成到 build/entitlements.plist；若项目根目录自带 entitlements.plist 或显式配置 osx_entitlements_file 则优先复用，显式路径缺失时自动重建）
+cat build/entitlements.plist
 
-# 检查生成的权限文件
-cat entitlements.plist
+# 仅在需要调试器附加（get-task-allow）等开发权限时附加 --development
+unifypy . --config build.json --development --verbose
 ```
-- 检查配置文件中的权限描述
-- 确保 Bundle ID 格式正确（`com.company.appname`）
-- 权限字段参考 [PERMISSIONS.md](PERMISSIONS.md) 与 `build_comprehensive.json`
+- 检查配置文件中的权限描述；无证书（ad-hoc）签名默认不开启 Hardened Runtime，无需 `--development` 即可正常启动
+- 确保 Bundle ID 格式正确（`com.company.appname`），且 macOS 打包 DMG 时使用 `onefile: false`（`onefile: true` 仅适用于 `--skip-installer`）
+- 权限字段与签名策略参考 [PERMISSIONS.md](PERMISSIONS.md) 与 [高级配置参考](docs/advanced-configuration.md)
 
 **Q: Linux依赖缺失？**
 ```bash
@@ -924,7 +924,9 @@ unifypy . --config build.json --clean --notarize
 }
 ```
 
-**注意**：ad-hoc 签名的应用无法公证；正式公证需要配置有效的 codesign identity。缺少工具或凭据且传入 `--notarize` 时构建会报错。
+**注意**：
+- ad-hoc 签名（未配置证书或显式 `"-"`）不启用 `--options runtime` 且无法公证；正式公证需配置有效的 Developer ID 证书（自动开启 `--options runtime --timestamp` 并执行 `codesign --verify --deep --strict` 校验）。
+- 传入 `--notarize` 时会精确公证本轮生成的 `.dmg`（而非按目录扫描旧包），并强校验 `notarytool` 返回 `status == "Accepted"` 后再执行 `stapler`。缺少工具或凭据时构建直接失败。
 
 ### Windows MSI（实验性）
 
