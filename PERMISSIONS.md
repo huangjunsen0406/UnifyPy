@@ -295,10 +295,14 @@ UnifyPy 会将权限描述自动映射到相应的 Entitlements：
 }
 ```
 
-- 权限更灵活
-- 可访问更广泛的系统资源
+- 权限更灵活，适用于多数桌面应用的直接分发与 Apple 公证
 - 麦克风使用 `com.apple.security.device.audio-input`
-- 适用于多数桌面应用的直接分发
+- 默认写入 `com.apple.security.cs.disable-library-validation = true`（确保 PyInstaller 内嵌的 `libpython` 及第三方 wheel 动态库可在 Hardened Runtime 下正常加载；若所有依赖均由同一 Team ID 签名，可显式配置 `"disable_library_validation": false` 关闭）
+- 可按需单独启用运行时例外（无需开启 `--development`）：
+  - `"allow_jit": true` → `com.apple.security.cs.allow-jit`
+  - `"allow_unsigned_executable_memory": true` → `com.apple.security.cs.allow-unsigned-executable-memory`
+  - `"allow_dyld_environment_variables": true` → `com.apple.security.cs.allow-dyld-environment-variables`
+  - `"print_access": true` → `com.apple.security.print`
 
 ### 沙盒（Mac App Store）
 
@@ -318,20 +322,30 @@ UnifyPy 会将权限描述自动映射到相应的 Entitlements：
 - 需要显式的文件访问权限
 - 将自动添加：`com.apple.security.app-sandbox = true`
 
+## 签名策略与 Entitlements 文件优先级
+
+- **无开发者证书（ad-hoc，默认 `identity="-"`）**：仅执行基础 `codesign --force --sign -`，**不会**强制开启 `--options runtime`，避免触发无 Team ID 的 Library Validation 导致启动闪退；无需手动加 `--development` 即可正常运行。
+- **正式证书（Developer ID / `UNIFYPY_CODESIGN_IDENTITY` / `macos.codesign_identity`）**：自动启用 `--options runtime --timestamp`，并在签名后执行 `codesign --verify --deep --strict` 严格校验（任何签名或校验失败都会中止构建）。
+- **嵌套 helper / framework 签名**：可在 `platforms.macos.nested_codesign` 中声明嵌套目标及各自独立的 `entitlements` 文件，UnifyPy 会按“由内向外”顺序签名且外层不附加 `--deep`，保留嵌套组件独立权限。
+- **Entitlements 文件解析优先级**：
+  1. 显式配置的 `osx_entitlements_file`（按 `project_dir` 解析）：文件存在时校验 plist 格式并直接复用；若配置了路径但文件不存在，会打印警告并按当前 `platforms.macos` 配置自动重新生成一份。
+  2. 项目根目录已有的 `entitlements.plist`：视为用户托管文件，校验格式后直接复用。
+  3. 自动生成：当需要 entitlements 时，每次构建都会在 `build/entitlements.plist` 重新生成，不污染项目根目录，避免从 `--development` 切回生产构建时残留调试权限。
+
 ## 开发模式
 
-启用开发模式以测试未签名应用：
+默认使用 **production** entitlements（不含调试权限）。仅在需要附加调试器或宽泛本机调试权限时显式启用 `--development`（或 `--debug`）：
 
 ```bash
 unifypy . --config build.json --development
 ```
 
-开发模式会自动添加：
+开发模式会额外添加：
 
-- `com.apple.security.get-task-allow`（调试）
-- `com.apple.security.cs.allow-jit`（Python 的 JIT 编译）
-- `com.apple.security.cs.allow-unsigned-executable-memory`（Python 运行时）
-- `com.apple.security.cs.disable-library-validation`（动态库）
+- `com.apple.security.get-task-allow`（调试器附加；注意：包含此键无法通过 Apple 公证）
+- `com.apple.security.cs.allow-jit`（JIT 编译）
+- `com.apple.security.cs.allow-unsigned-executable-memory`（未签名可执行内存）
+- `com.apple.security.cs.disable-library-validation`（关闭库验证）
 - `com.apple.security.cs.allow-dyld-environment-variables`（动态链接器环境变量）
 - 增强的文件系统访问权限
 - AppleScript 自动化权限

@@ -2,18 +2,21 @@
 # -*- coding: utf-8 -*-
 """PyInstaller command builder, validation, entitlements setup, and .spec facade."""
 
+import glob
 import os
 import re
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from ..core.config import extract_platform_section
 from ..core.macos_permissions import CONFIG_TO_PLIST_MAPPING
 from ..core.platforms import normalize_platform
 from ..utils.entitlements_generator import EntitlementsGenerator
 from ..utils.icon_converter import IconConverter
-from ..utils.paths import split_source_dest
+from ..utils.macos_codesign import resolve_codesign_identity
+from ..utils.paths import resolve_against_project, split_source_dest
 from .options import BOOLEAN_OPTIONS, LIST_OPTIONS, PYINSTALLER_OPTIONS
-from .spec_renderer import extract_macos_section, render_spec_file
+from .spec_renderer import render_spec_file
 
 _BUNDLE_ID_RE = re.compile(
     r"^[a-zA-Z0-9]([a-zA-Z0-9\-]*[a-zA-Z0-9])?"
@@ -99,6 +102,12 @@ class PyInstallerConfigBuilder:
         return f"{source}{target_sep}{dest}"
 
     def _source_path_exists(self, source_path: str) -> bool:
+        if glob.has_magic(source_path):
+            if glob.glob(source_path):
+                return True
+            if self.project_dir is not None and not os.path.isabs(source_path):
+                return bool(glob.glob(str(self.project_dir / source_path)))
+            return False
         if os.path.exists(source_path):
             return True
         if self.project_dir is not None:
@@ -134,7 +143,7 @@ class PyInstallerConfigBuilder:
             "osx_entitlements_file",
         ):
             file_path = py_config.get(file_opt)
-            if file_path and not os.path.exists(file_path):
+            if file_path and not self._source_path_exists(file_path):
                 errors.append(f"{file_opt} 指定的文件不存在: {file_path}")
 
         for dir_opt in ("distpath", "workpath", "specpath", "upx_dir"):
@@ -149,7 +158,7 @@ class PyInstallerConfigBuilder:
 
     def _validate_macos_config(self, build_config: Dict[str, Any]) -> List[str]:
         errors: List[str] = []
-        macos_config = extract_macos_section(build_config)
+        macos_config = extract_platform_section(build_config, "macos")
         if not macos_config:
             return errors
 
@@ -176,59 +185,121 @@ class PyInstallerConfigBuilder:
 
         return errors
 
+    @staticmethod
+    def _extract_explicit_entitlements(
+        build_config: Dict[str, Any], macos_config: Dict[str, Any]
+    ) -> Optional[str]:
+        macos_py = macos_config.get("pyinstaller")
+        merged_py = build_config.get("pyinstaller")
+        candidates = (
+            macos_py.get("osx_entitlements_file") if isinstance(macos_py, dict) else None,
+            merged_py.get("osx_entitlements_file") if isinstance(merged_py, dict) else None,
+            build_config.get("osx_entitlements_file"),
+        )
+        for candidate in candidates:
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()
+        return None
+
     def generate_entitlements_if_needed(
         self,
         build_config: Dict[str, Any],
         project_dir: Path,
         development: bool = False,
     ) -> Optional[str]:
-        """Generate ``entitlements.plist`` when macOS permissions/sandbox require it."""
+        """Resolve or generate ``entitlements.plist`` for macOS builds.
+
+        Precedence:
+            1. Explicit ``osx_entitlements_file`` (resolved relative to *project_dir*).
+               If the configured file is missing, warn and regenerate it at that path.
+            2. User-managed ``<project_dir>/entitlements.plist`` if present.
+            3. Auto-generated ``<project_dir>/build/entitlements.plist`` (always rebuilt
+               fresh when entitlements are needed so mode/config changes never go stale).
+        """
         if self.current_platform != "macos":
             return None
 
-        macos_config = extract_macos_section(build_config)
-        if not macos_config:
-            return None
+        project_root = Path(project_dir)
+        macos_config = extract_platform_section(build_config, "macos")
 
-        project_entitlements = project_dir / "entitlements.plist"
-        if project_entitlements.exists():
+        explicit_raw = self._extract_explicit_entitlements(build_config, macos_config)
+        if explicit_raw:
+            explicit_path = resolve_against_project(explicit_raw, project_root)
+            if explicit_path.is_file():
+                self.entitlements_generator.validate_entitlements_file(explicit_path)
+                self._log(f"使用配置指定的 entitlements.plist: {explicit_path}", "info")
+                return str(explicit_path)
+
+            if explicit_path.exists():
+                raise ValueError(
+                    f"osx_entitlements_file 指向的路径不是文件: {explicit_path}"
+                )
+
+            self._log(
+                f"配置指定的 entitlements.plist 不存在，将按当前配置重新生成: {explicit_path}",
+                "warning",
+            )
+            if not self.entitlements_generator.generate_entitlements_file(
+                macos_config, explicit_path, development
+            ):
+                raise RuntimeError(f"重新生成 entitlements.plist 失败: {explicit_path}")
+            self._log(f"已重新生成 entitlements.plist: {explicit_path}", "success")
+            return str(explicit_path)
+
+        project_entitlements = project_root / "entitlements.plist"
+        if project_entitlements.is_file():
+            self.entitlements_generator.validate_entitlements_file(project_entitlements)
             self._log(f"复用项目现有 entitlements.plist: {project_entitlements}", "info")
             return str(project_entitlements)
 
-        explicit_entitlements = build_config.get("osx_entitlements_file") or (
-            build_config.get("pyinstaller", {}).get("osx_entitlements_file")
-        )
-        if explicit_entitlements and os.path.exists(explicit_entitlements):
-            self._log(f"使用配置指定的 entitlements.plist: {explicit_entitlements}", "info")
-            return explicit_entitlements
-
-        if not self._needs_entitlements(macos_config):
-            return None
-
-        if not self.entitlements_generator.generate_entitlements_file(
-            macos_config, project_entitlements, development
+        if not self._needs_entitlements(
+            macos_config, build_config=build_config, development=development
         ):
-            self._log("自动生成 entitlements.plist 失败", "error")
             return None
 
-        self._log(f"已生成 entitlements.plist: {project_entitlements}", "success")
+        generated_path = project_root / "build" / "entitlements.plist"
+        if not self.entitlements_generator.generate_entitlements_file(
+            macos_config, generated_path, development
+        ):
+            raise RuntimeError(f"自动生成 entitlements.plist 失败: {generated_path}")
+
+        self._log(f"已生成 entitlements.plist: {generated_path}", "success")
         summary = self.entitlements_generator.get_required_entitlements_summary(
             macos_config
         )
         for category, permissions in summary.items():
             self._log(f"权限需求 [{category}]: {', '.join(permissions)}", "info")
 
-        return str(project_entitlements)
+        return str(generated_path)
 
     @staticmethod
-    def _needs_entitlements(macos_config: Dict[str, Any]) -> bool:
+    def _needs_entitlements(
+        macos_config: Dict[str, Any],
+        build_config: Optional[Dict[str, Any]] = None,
+        development: bool = False,
+    ) -> bool:
+        if development:
+            return True
         if any(macos_config.get(key) for key in CONFIG_TO_PLIST_MAPPING):
             return True
-        return bool(
-            macos_config.get("sandboxed")
-            or macos_config.get("app_transport_security")
-            or macos_config.get("app_groups")
-        )
+        if any(
+            macos_config.get(key)
+            for key in (
+                "sandboxed",
+                "app_transport_security",
+                "app_groups",
+                "print_access",
+                "allow_jit",
+                "allow_unsigned_executable_memory",
+                "allow_dyld_environment_variables",
+            )
+        ):
+            return True
+        if macos_config.get("disable_library_validation") is not None:
+            return True
+        if build_config is not None and resolve_codesign_identity(build_config):
+            return True
+        return False
 
     def update_config_with_auto_entitlements(
         self,
@@ -241,9 +312,9 @@ class PyInstallerConfigBuilder:
             build_config, project_dir, development
         )
         if entitlements_path:
-            updated.setdefault("pyinstaller", {})["osx_entitlements_file"] = (
-                entitlements_path
-            )
+            py_section = dict(updated.get("pyinstaller") or {})
+            py_section["osx_entitlements_file"] = entitlements_path
+            updated["pyinstaller"] = py_section
         return updated
 
     def convert_icon_for_platform(

@@ -3,15 +3,17 @@
 """Lifecycle plugin generating .spec files, invoking PyInstaller, and running macOS post-processing."""
 
 from pathlib import Path
-from typing import List
+from typing import Any, Dict, List, Optional
 
 from unifypy.core.event_bus import EventBus
 from unifypy.core.events import BUILD_EXECUTABLE
+from unifypy.core.formats import resolve_requested_formats
 from unifypy.core.plugin import BasePlugin
 from unifypy.platforms.macos.post_processor import MacOSPostProcessor
 from unifypy.pyinstaller.config_builder import PyInstallerConfigBuilder
 from unifypy.utils.info_plist_updater import InfoPlistUpdater
 from unifypy.utils.macos_codesign import MacOSCodeSigner, resolve_codesign_identity
+from unifypy.utils.paths import resolve_against_project
 from unifypy.utils.progress_callback_factory import ProgressCallbackFactory
 
 STAGE_NAME = "可执行文件构建"
@@ -49,17 +51,34 @@ class PyInstallerPlugin(BasePlugin):
             verbose=is_verbose,
         )
 
-        if mac_processor.is_macos():
+        py_config = ctx.config.get_pyinstaller_config()
+        is_onefile = bool(py_config.get("onefile"))
+        self._validate_macos_onefile_combo(ctx, is_onefile)
+
+        if py_config.get("distpath"):
+            ctx.dist_dir = resolve_against_project(
+                str(py_config["distpath"]), ctx.project_dir
+            )
+
+        if mac_processor.is_macos() and not is_onefile:
             updated = mac_processor.prepare_entitlements_config(
                 ctx.config, ctx.project_dir, ctx.args
             )
-            if updated and isinstance(updated.get("pyinstaller"), dict):
-                ctx.config.merged_config.setdefault("pyinstaller", {}).update(
-                    updated["pyinstaller"]
-                )
+            entitlements_path = (
+                updated.get("pyinstaller", {}).get("osx_entitlements_file")
+                if isinstance(updated, dict)
+                and isinstance(updated.get("pyinstaller"), dict)
+                else None
+            )
+            if entitlements_path:
+                ctx.config.merged_config.setdefault("pyinstaller", {})[
+                    "osx_entitlements_file"
+                ] = entitlements_path
 
         spec_file = self._ensure_spec_file(ctx, builder)
-        command = self.build_pyinstaller_command(spec_file)
+        command = self.build_pyinstaller_command(
+            spec_file, py_config=ctx.config.get_pyinstaller_config()
+        )
 
         success = ctx.runner.run_command(
             command,
@@ -75,7 +94,7 @@ class PyInstallerPlugin(BasePlugin):
 
         self._verify_output(ctx)
 
-        if mac_processor.is_macos():
+        if mac_processor.is_macos() and not is_onefile:
             app_name = ctx.config.get("name")
             mac_processor.process_built_app(
                 app_name, ctx.dist_dir, ctx.config, ctx.project_dir
@@ -83,6 +102,30 @@ class PyInstallerPlugin(BasePlugin):
 
         if ctx.progress:
             ctx.progress.complete_stage(STAGE_NAME)
+
+    @staticmethod
+    def _validate_macos_onefile_combo(ctx, is_onefile: bool) -> None:
+        if (
+            not is_onefile
+            or getattr(ctx.config, "current_platform", None) != "macos"
+            or getattr(ctx.args, "skip_installer", False)
+        ):
+            return
+        platform_cfg = (
+            ctx.config.get_platform_config("macos")
+            if hasattr(ctx.config, "get_platform_config")
+            else {}
+        )
+        requested = resolve_requested_formats(
+            "macos",
+            cli_format=getattr(ctx.args, "format", None),
+            platform_config=platform_cfg,
+        )
+        if "dmg" in requested:
+            raise ValueError(
+                "macOS 下 onefile=True 仅生成裸可执行文件而非 .app 应用包，"
+                "无法直接打包为 DMG；请设置 onefile=false，或附加 --skip-installer。"
+            )
 
     def _ensure_spec_file(
         self, ctx, builder: PyInstallerConfigBuilder
@@ -121,10 +164,12 @@ class PyInstallerPlugin(BasePlugin):
         }
         if spec_input.get("icon"):
             spec_input = builder.convert_icon_for_platform(spec_input, ctx.project_dir)
-        if platform == "macos" and not spec_input.get("codesign_identity"):
+        if platform == "macos":
             resolved_identity = resolve_codesign_identity(ctx.config)
             if resolved_identity:
                 spec_input["codesign_identity"] = resolved_identity
+            else:
+                spec_input.pop("codesign_identity", None)
         platforms_map = ctx.config.merged_config.get("platforms")
         if isinstance(platforms_map, dict) and platforms_map:
             spec_input["platforms"] = platforms_map
@@ -142,9 +187,25 @@ class PyInstallerPlugin(BasePlugin):
         return spec_file
 
     @staticmethod
-    def build_pyinstaller_command(spec_file: Path) -> List[str]:
+    def build_pyinstaller_command(
+        spec_file: Path, py_config: Optional[Dict[str, Any]] = None
+    ) -> List[str]:
         """Build the pyinstaller argv (always overwrite existing dist output via -y)."""
-        return ["pyinstaller", "-y", str(spec_file)]
+        cmd = ["pyinstaller", "-y"]
+        if isinstance(py_config, dict):
+            if py_config.get("clean"):
+                cmd.append("--clean")
+            for cfg_key, flag in (
+                ("distpath", "--distpath"),
+                ("workpath", "--workpath"),
+                ("upx_dir", "--upx-dir"),
+                ("log_level", "--log-level"),
+            ):
+                val = py_config.get(cfg_key)
+                if val is not None and str(val).strip():
+                    cmd.extend([flag, str(val).strip()])
+        cmd.append(str(spec_file))
+        return cmd
 
     def _pyinstaller_failure_error(self, ctx) -> RuntimeError:
         stdout = getattr(ctx.runner, "last_stdout", None) or ""

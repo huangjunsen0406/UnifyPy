@@ -808,15 +808,17 @@ unifypy . --config build.json --clean --verbose
 
 **Q: macOS permission configuration issues?**
 ```bash
-# Use development mode to auto-generate permission files
-unifypy . --config build.json --development --verbose
+# Inspect auto-generated entitlements (written to build/entitlements.plist by default;
+# explicit osx_entitlements_file or project-root entitlements.plist takes precedence,
+# and missing explicit paths are automatically regenerated)
+cat build/entitlements.plist
 
-# Check generated permission files
-cat entitlements.plist
+# Only pass --development when debugger attachment (get-task-allow) or debug permissions are needed
+unifypy . --config build.json --development --verbose
 ```
-- Check permission descriptions in configuration file
-- Ensure Bundle ID format is correct (`com.company.appname`)
-- Refer to [PERMISSIONS.md](PERMISSIONS.md) and `build_comprehensive.json`
+- Check permission descriptions in your config; ad-hoc signing (`identity="-"`) does not force Hardened Runtime, so unsigned/ad-hoc apps launch without `--development`
+- Ensure Bundle ID format is valid (`com.company.appname`), and keep `onefile: false` when building macOS DMGs (`onefile: true` is only allowed with `--skip-installer`)
+- Refer to [PERMISSIONS_EN.md](PERMISSIONS_EN.md) and [Advanced Configuration](docs/advanced-configuration-en.md)
 
 **Q: Linux dependencies missing?**
 ```bash
@@ -903,6 +905,10 @@ export UNIFYPY_APPLE_PASSWORD="app-specific-password"
 
 unifypy . --config build.json --clean --notarize
 ```
+
+**Notes**:
+- Ad-hoc signing (no certificate or explicit `"-"`) omits `--options runtime` and cannot be notarized; notarization requires a valid Developer ID identity (automatically enables `--options runtime --timestamp` and enforces `codesign --verify --deep --strict`).
+- `--notarize` submits the exact artifact built in the current run and verifies `notarytool` returns `status == "Accepted"` before stapling. Missing tools, credentials, or signing failures abort the build.
 
 ### Windows MSI (Experimental)
 

@@ -6,14 +6,14 @@ import copy
 import datetime
 import hashlib
 import json
-import os
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from unifypy.core.config import extract_platform_section
 from unifypy.core.version import get_version
-from unifypy.utils.paths import TEMPLATES_DIR
+from unifypy.utils.macos_codesign import resolve_codesign_identity
+from unifypy.utils.paths import TEMPLATES_DIR, resolve_against_project
 
 # Runtime CLI flags that should never invalidate cached .spec / build hashes.
 _VOLATILE_CONFIG_KEYS = (
@@ -81,6 +81,10 @@ class CacheManager:
             hash_factors["platform_config"] = extract_platform_section(
                 build_config, platform
             )
+            if platform == "macos":
+                hash_factors["macos_codesign_identity"] = resolve_codesign_identity(
+                    build_config
+                )
 
         resource_hashes = self._hash_referenced_resources(build_config, platform)
         if resource_hashes:
@@ -129,17 +133,38 @@ class CacheManager:
             inno_opts = platform_cfg.get("inno_setup", {})
             candidates.extend([inno_opts.get("setup_icon"), inno_opts.get("license_file")])
         elif platform == "macos":
-            candidates.extend([platform_cfg.get("icon"), platform_cfg.get("info_plist")])
+            macos_py = (
+                platform_cfg.get("pyinstaller")
+                if isinstance(platform_cfg.get("pyinstaller"), dict)
+                else {}
+            )
+            merged_py = (
+                build_config.get("pyinstaller")
+                if isinstance(build_config.get("pyinstaller"), dict)
+                else {}
+            )
+            candidates.extend(
+                [
+                    platform_cfg.get("icon"),
+                    platform_cfg.get("info_plist"),
+                    macos_py.get("osx_entitlements_file"),
+                    merged_py.get("osx_entitlements_file"),
+                    build_config.get("osx_entitlements_file"),
+                ]
+            )
         elif platform == "linux":
             for fmt in ("deb", "rpm", "appimage"):
                 candidates.append(platform_cfg.get(fmt, {}).get("icon"))
 
         digests: Dict[str, str] = {}
         for resource_path in candidates:
-            if not resource_path or not os.path.exists(resource_path):
+            if not resource_path or not isinstance(resource_path, str):
+                continue
+            resolved_path = resolve_against_project(resource_path, self.project_dir)
+            if not resolved_path.is_file():
                 continue
             try:
-                digests[resource_path] = self._md5_file(resource_path)
+                digests[resource_path] = self._md5_file(str(resolved_path))
             except OSError:
                 continue
         return digests

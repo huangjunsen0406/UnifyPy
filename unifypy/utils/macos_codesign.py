@@ -7,7 +7,7 @@ import plistlib
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from unifypy.core import logutil
 from unifypy.core.config import extract_platform_section
@@ -25,7 +25,9 @@ def resolve_codesign_identity(config_or_manager: Any = None) -> Optional[str]:
         4. Top-level ``pyinstaller.codesign_identity`` / ``codesign_identity``
     """
     env_identity = (os.environ.get("UNIFYPY_CODESIGN_IDENTITY") or "").strip()
-    if env_identity and env_identity != "-":
+    if env_identity == "-":
+        return None
+    if env_identity:
         return env_identity
 
     raw_dict: Dict[str, Any] = {}
@@ -60,7 +62,9 @@ def resolve_codesign_identity(config_or_manager: Any = None) -> Optional[str]:
     for candidate in candidates:
         if isinstance(candidate, str):
             cleaned = candidate.strip()
-            if cleaned and cleaned != "-":
+            if cleaned == "-":
+                return None
+            if cleaned:
                 return cleaned
     return None
 
@@ -84,6 +88,7 @@ class MacOSCodeSigner:
         app_path: Path,
         entitlements_path: Optional[Path] = None,
         identity: Optional[str] = None,
+        nested_targets: Optional[List[Tuple[Path, Optional[Path]]]] = None,
     ) -> bool:
         if not app_path.exists() or not app_path.name.endswith(".app"):
             logutil.error(f"无效的 .app 包: {app_path}")
@@ -91,25 +96,62 @@ class MacOSCodeSigner:
 
         codesign_bin = self.codesign_path or "codesign"
         sign_identity = (identity or "").strip() or "-"
-        is_developer_id = sign_identity != "-"
+        has_real_identity = sign_identity != "-"
 
-        self._strip_existing_signature(app_path, codesign_bin)
+        use_inside_out = bool(nested_targets)
+        if use_inside_out:
+            for target_path, target_entitlements in nested_targets or []:
+                if not target_path.exists():
+                    logutil.error(f"嵌套签名目标不存在: {target_path}")
+                    return False
+                if not self._run_codesign_target(
+                    codesign_bin=codesign_bin,
+                    target_path=target_path,
+                    sign_identity=sign_identity,
+                    has_real_identity=has_real_identity,
+                    entitlements_path=target_entitlements,
+                    deep=False,
+                ):
+                    return False
 
-        cmd = [
-            codesign_bin,
-            "--force",
-            "--deep",
-            "--sign",
-            sign_identity,
-            "--options",
-            "runtime",
-        ]
-        # Apple Notarization requires a secure timestamp for Developer ID signatures.
-        if is_developer_id:
-            cmd.append("--timestamp")
+        if self._run_codesign_target(
+            codesign_bin=codesign_bin,
+            target_path=app_path,
+            sign_identity=sign_identity,
+            has_real_identity=has_real_identity,
+            entitlements_path=entitlements_path,
+            deep=not use_inside_out,
+        ):
+            if self.verbose:
+                mode = sign_identity if has_real_identity else "ad-hoc"
+                logutil.info(f"已完成 macOS 代码签名 ({mode}): {app_path.name}")
+            return True
+
+        self._ensure_main_executable_mode(app_path)
+        return False
+
+    @staticmethod
+    def _run_codesign_target(
+        *,
+        codesign_bin: str,
+        target_path: Path,
+        sign_identity: str,
+        has_real_identity: bool,
+        entitlements_path: Optional[Path],
+        deep: bool,
+    ) -> bool:
+        cmd = [codesign_bin, "--force"]
+        if deep:
+            cmd.append("--deep")
+        cmd.extend(["--sign", sign_identity])
+        # Hardened runtime & secure timestamp are for real certificates (e.g. Developer ID).
+        # Ad-hoc ("-") signatures must not force hardened runtime, which triggers Library
+        # Validation without a shared certificate Team ID and crashes PyInstaller apps on launch.
+        if has_real_identity:
+            cmd.extend(["--options", "runtime", "--timestamp"])
         if entitlements_path and entitlements_path.is_file():
             cmd.extend(["--entitlements", str(entitlements_path)])
-        cmd.append(str(app_path))
+        cmd.append(str(target_path))
 
         try:
             result = subprocess.run(
@@ -121,18 +163,42 @@ class MacOSCodeSigner:
                 check=False,
             )
         except OSError as exc:
-            logutil.error(f"调用 codesign 异常: {exc}")
+            logutil.error(f"调用 codesign 异常 ({target_path.name}): {exc}")
             return False
 
-        if result.returncode == 0:
-            if self.verbose:
-                mode = sign_identity if is_developer_id else "ad-hoc"
-                logutil.info(f"已完成 macOS 代码签名 ({mode}): {app_path.name}")
-            return True
+        if result.returncode != 0:
+            logutil.error(
+                f"代码签名失败 ({target_path.name}): {result.stderr.strip()}"
+            )
+            return False
+        return True
 
-        logutil.error(f"代码签名失败: {result.stderr.strip()}")
-        self._ensure_main_executable_mode(app_path)
-        return False
+    def verify_app_signature(self, app_path: Path) -> bool:
+        """Strictly verify a signed ``.app`` bundle via ``codesign --verify --deep --strict``."""
+        if not app_path.exists() or not app_path.name.endswith(".app"):
+            logutil.error(f"无效的 .app 包: {app_path}")
+            return False
+
+        codesign_bin = self.codesign_path or "codesign"
+        cmd = [codesign_bin, "--verify", "--deep", "--strict", str(app_path)]
+        try:
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding=get_subprocess_encoding(),
+                errors="replace",
+                check=False,
+            )
+        except OSError as exc:
+            logutil.error(f"执行 codesign 校验异常: {exc}")
+            return False
+
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip()
+            logutil.error(f"代码签名校验未通过 ({app_path.name}): {detail}")
+            return False
+        return True
 
     def sign_artifact(self, artifact_path: Path, identity: str) -> bool:
         """Sign a distributable macOS artifact (e.g. ``.dmg``) with a Developer ID identity."""

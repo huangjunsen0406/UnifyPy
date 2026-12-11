@@ -64,6 +64,7 @@ _PYINSTALLER_FORWARD_KEYS = (
     "console",
     "icon",
     "name",
+    "hooks",
     "distpath",
     "workpath",
     "specpath",
@@ -73,6 +74,24 @@ _PYINSTALLER_FORWARD_KEYS = (
     "strip",
     "noupx",
     "optimize",
+)
+
+# PyInstaller fields declared as stringOrArray in build.schema.json.
+_PYINSTALLER_LIST_KEYS = (
+    "add_data",
+    "add_binary",
+    "hidden_import",
+    "exclude_module",
+    "additional_hooks_dir",
+    "runtime_hook",
+    "collect_submodules",
+    "collect_data",
+    "collect_binaries",
+    "collect_all",
+    "copy_metadata",
+    "recursive_copy_metadata",
+    "pathex",
+    "upx_exclude",
 )
 
 
@@ -428,6 +447,12 @@ class ConfigManager:
             bundle_id = self.get_platform_config("macos").get("bundle_identifier")
             if bundle_id:
                 py_config["osx_bundle_identifier"] = bundle_id
+
+        for list_key in _PYINSTALLER_LIST_KEYS:
+            val = py_config.get(list_key)
+            if isinstance(val, str):
+                cleaned = val.strip()
+                py_config[list_key] = [cleaned] if cleaned else []
 
         return py_config
 

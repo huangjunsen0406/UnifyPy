@@ -96,11 +96,14 @@ class EntitlementsGenerator:
         if macos_config.get("local_network_usage_description"):
             entitlements["com.apple.security.network.server"] = True
 
-        if macos_config.get("sandboxed", False):
+        is_sandboxed = bool(macos_config.get("sandboxed", False))
+        if is_sandboxed:
             entitlements["com.apple.security.app-sandbox"] = True
             self._add_sandbox_entitlements(entitlements, macos_config)
         else:
             entitlements["com.apple.security.app-sandbox"] = False
+
+        self._add_runtime_entitlements(entitlements, macos_config, is_sandboxed)
 
         if development:
             self._add_development_entitlements(entitlements)
@@ -160,6 +163,33 @@ class EntitlementsGenerator:
             entitlements["com.apple.security.assets.pictures.read-write"] = True
 
     @staticmethod
+    def _add_runtime_entitlements(
+        entitlements: Dict[str, Any],
+        macos_config: Dict[str, Any],
+        is_sandboxed: bool,
+    ) -> None:
+        # Non-sandboxed PyInstaller apps commonly load embedded libpython and wheel dylibs;
+        # enable disable-library-validation by default unless explicitly set to False.
+        disable_lib_val = macos_config.get("disable_library_validation")
+        if disable_lib_val is True or (disable_lib_val is None and not is_sandboxed):
+            entitlements["com.apple.security.cs.disable-library-validation"] = True
+
+        runtime_flags = (
+            ("allow_jit", "com.apple.security.cs.allow-jit"),
+            (
+                "allow_unsigned_executable_memory",
+                "com.apple.security.cs.allow-unsigned-executable-memory",
+            ),
+            (
+                "allow_dyld_environment_variables",
+                "com.apple.security.cs.allow-dyld-environment-variables",
+            ),
+        )
+        for cfg_key, entitlement_key in runtime_flags:
+            if macos_config.get(cfg_key):
+                entitlements[entitlement_key] = True
+
+    @staticmethod
     def _add_development_entitlements(entitlements: Dict[str, Any]) -> None:
         dev_keys = (
             "com.apple.security.get-task-allow",
@@ -195,6 +225,17 @@ class EntitlementsGenerator:
 
         if macos_config.get("print_access"):
             entitlements["com.apple.security.print"] = True
+
+    @staticmethod
+    def validate_entitlements_file(path: Path) -> None:
+        """Verify *path* parses as a valid Apple plist dictionary."""
+        try:
+            with open(path, "rb") as handle:
+                data = plistlib.load(handle)
+        except (OSError, plistlib.InvalidFileException, ValueError) as exc:
+            raise ValueError(f"entitlements.plist 文件无效 ({path}): {exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError(f"entitlements.plist 根节点必须为 dict: {path}")
 
     def generate_entitlements_file(
         self, macos_config: Dict[str, Any], output_path: Path, development: bool = False
